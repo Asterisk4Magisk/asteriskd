@@ -561,6 +561,7 @@ struct asteriskd_process_spec {
     int inherited_fd_targets[ASTERISKD_PROCESS_MAX_INHERITED_FDS];
     size_t inherited_fd_count;
     enum asteriskd_process_output_mode output_mode;
+    bool prepare_access_log;
     bool unlimited_locked_memory;
 };
 
@@ -885,6 +886,7 @@ struct asteriskd_child_process {
     bool owns_stdout_fd;
     bool owns_stderr_fd;
     bool owns_setup_status_fd;
+    char access_log_error[128U];
 };
 
 enum asteriskd_child_setup_message_kind {
@@ -2112,6 +2114,7 @@ struct asteriskd_log_file_backend {
 
 int asteriskd_log_open_append_fd(
     const char *, int *, char *, size_t);
+int asteriskd_log_prepare_file(const char *, char *, size_t);
 
 struct asteriskd_logger {
     int fd;

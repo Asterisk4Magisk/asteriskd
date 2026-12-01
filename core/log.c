@@ -335,11 +335,10 @@ static int system_log_openat(
     int opened;
     if (flags == directory_flags && mode == 0U) {
         opened = openat(parent_fd, name, O_PATH | O_DIRECTORY | O_CLOEXEC);
-    } else if (flags == file_flags && mode == 0600U) {
-        opened = openat(
-            parent_fd, name,
-            O_WRONLY | O_APPEND | O_CREAT | O_NONBLOCK | O_CLOEXEC,
-            0600);
+    } else if ((flags & ~(uint32_t)ASTERISKD_LOG_OPEN_NOFOLLOW) == file_flags && mode == 0600U) {
+        int open_flags = O_WRONLY | O_APPEND | O_CREAT | O_NONBLOCK | O_CLOEXEC;
+        if ((flags & ASTERISKD_LOG_OPEN_NOFOLLOW) != 0U) open_flags |= O_NOFOLLOW;
+        opened = openat(parent_fd, name, open_flags, 0600);
     } else {
         errno = EINVAL;
         return -1;
@@ -433,21 +432,26 @@ int asteriskd_log_sibling_path(const char *log_path, const char *name, char *out
 
 static int open_log_path(
     const char *path,
+    bool nofollow,
     const struct asteriskd_log_file_backend *backend,
     void *context,
     int *out,
     int *parent_out,
-    struct asteriskd_log_file_metadata *parent_metadata_out) {
+    struct asteriskd_log_file_metadata *parent_metadata_out,
+    char *error,
+    size_t error_size) {
     uint32_t directory_flags = ASTERISKD_LOG_OPEN_DIRECTORY | ASTERISKD_LOG_OPEN_CLOEXEC;
     int current = -1;
     int open_result = backend->open_root(context, directory_flags, &current);
     if (open_result != 0 || current < 0) {
+        asteriskd_error_copy(error, error_size, "open log root directory failed");
         if (current >= 0) (void)backend->close_fd(context, current);
         return ASTERISKD_LOG_IO;
     }
     struct asteriskd_log_file_metadata current_metadata;
     if (backend->fstat_fd(context, current, &current_metadata) != 0 ||
         current_metadata.kind != ASTERISKD_FILE_DIRECTORY) {
+        asteriskd_error_copy(error, error_size, "inspect log root directory failed");
         (void)backend->close_fd(context, current);
         return ASTERISKD_LOG_IO;
     }
@@ -462,9 +466,12 @@ static int open_log_path(
         uint32_t flags = slash == NULL ?
             (ASTERISKD_LOG_OPEN_APPEND | ASTERISKD_LOG_OPEN_CREATE |
              ASTERISKD_LOG_OPEN_NONBLOCK | ASTERISKD_LOG_OPEN_CLOEXEC) : directory_flags;
+        if (slash == NULL && nofollow) flags |= ASTERISKD_LOG_OPEN_NOFOLLOW;
         uint32_t mode = slash == NULL ? 0600U : 0U;
         open_result = backend->openat_fd(context, current, name, flags, mode, &next);
         if (open_result != 0 || next < 0) {
+            asteriskd_error_copy(error, error_size,
+                slash == NULL ? "open log file failed" : "open log directory failed");
             if (next >= 0) (void)backend->close_fd(context, next);
             (void)backend->close_fd(context, current);
             return ASTERISKD_LOG_IO;
@@ -474,6 +481,8 @@ static int open_log_path(
             ASTERISKD_FILE_REGULAR : ASTERISKD_FILE_DIRECTORY;
         if (backend->fstat_fd(context, next, &next_metadata) != 0 ||
             next_metadata.kind != expected) {
+            asteriskd_error_copy(error, error_size,
+                slash == NULL ? "inspect log file failed" : "inspect log directory failed");
             (void)backend->close_fd(context, next);
             (void)backend->close_fd(context, current);
             return ASTERISKD_LOG_IO;
@@ -483,11 +492,13 @@ static int open_log_path(
                  next_metadata.gid != current_metadata.gid) &&
                 backend->fchown_fd(
                     context, next, current_metadata.uid, current_metadata.gid) != 0) {
+                asteriskd_error_copy(error, error_size, "set log file owner failed");
                 (void)backend->close_fd(context, next);
                 (void)backend->close_fd(context, current);
                 return ASTERISKD_LOG_IO;
             }
             if (backend->fchmod_fd(context, next, 0600U) != 0) {
+                asteriskd_error_copy(error, error_size, "set log file mode failed");
                 (void)backend->close_fd(context, next);
                 (void)backend->close_fd(context, current);
                 return ASTERISKD_LOG_IO;
@@ -496,6 +507,8 @@ static int open_log_path(
             if (backend->fstat_fd(context, next, &verified) != 0 ||
                 verified.kind != ASTERISKD_FILE_REGULAR || verified.mode != 0600U ||
                 verified.uid != current_metadata.uid || verified.gid != current_metadata.gid) {
+                asteriskd_error_copy(error, error_size,
+                    "verify log file ownership and mode failed");
                 (void)backend->close_fd(context, next);
                 (void)backend->close_fd(context, current);
                 return ASTERISKD_LOG_IO;
@@ -506,6 +519,7 @@ static int open_log_path(
             return ASTERISKD_LOG_OK;
         }
         if (backend->close_fd(context, current) != 0) {
+            asteriskd_error_copy(error, error_size, "close log directory failed");
             (void)backend->close_fd(context, next);
             return ASTERISKD_LOG_IO;
         }
@@ -517,6 +531,7 @@ static int open_log_path(
 
 static int log_open_append_fd_with_backend(
     const char *path,
+    bool nofollow,
     const struct asteriskd_log_file_backend *file_backend,
     void *file_context,
     int *out,
@@ -532,9 +547,8 @@ static int log_open_append_fd_with_backend(
     int parent_fd = -1;
     struct asteriskd_log_file_metadata parent_metadata;
     memset(&parent_metadata, 0, sizeof(parent_metadata));
-    if (open_log_path(path, file_backend, file_context, &fd, &parent_fd,
-            &parent_metadata) != ASTERISKD_LOG_OK) {
-        asteriskd_error_format(error, error_size, "open append log failed");
+    if (open_log_path(path, nofollow, file_backend, file_context, &fd, &parent_fd,
+            &parent_metadata, error, error_size) != ASTERISKD_LOG_OK) {
         return ASTERISKD_LOG_IO;
     }
     if (file_backend->close_fd(file_context, parent_fd) != 0) {
@@ -553,11 +567,29 @@ int asteriskd_log_open_append_fd(
     size_t error_size) {
 #ifndef _WIN32
     return log_open_append_fd_with_backend(
-        path, &system_log_backend, NULL, out, error, error_size);
+        path, false, &system_log_backend, NULL, out, error, error_size);
 #else
     if (out != NULL) *out = -1;
     (void)path;
     asteriskd_error_format(error, error_size, "system append log is unavailable");
+    return ASTERISKD_LOG_IO;
+#endif
+}
+
+int asteriskd_log_prepare_file(const char *path, char *error, size_t error_size) {
+#ifndef _WIN32
+    int fd = -1;
+    int result = log_open_append_fd_with_backend(
+        path, true, &system_log_backend, NULL, &fd, error, error_size);
+    if (result != ASTERISKD_LOG_OK) return result;
+    if (close(fd) != 0) {
+        asteriskd_error_copy(error, error_size, "close prepared log file failed");
+        return ASTERISKD_LOG_IO;
+    }
+    return ASTERISKD_LOG_OK;
+#else
+    (void)path;
+    asteriskd_error_copy(error, error_size, "system append log is unavailable");
     return ASTERISKD_LOG_IO;
 #endif
 }
@@ -590,8 +622,8 @@ static int log_open_with_backend(
     struct asteriskd_log_file_metadata parent_metadata;
     memset(&parent_metadata, 0, sizeof(parent_metadata));
     if (open_log_path(
-            path, file_backend, file_context, &fd, &parent_fd,
-            &parent_metadata) != ASTERISKD_LOG_OK) {
+            path, false, file_backend, file_context, &fd, &parent_fd,
+            &parent_metadata, NULL, 0U) != ASTERISKD_LOG_OK) {
         asteriskd_error_format(error, error_size, "open structured log failed");
         return ASTERISKD_LOG_IO;
     }

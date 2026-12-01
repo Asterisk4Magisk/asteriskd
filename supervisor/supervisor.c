@@ -846,8 +846,16 @@ static int system_effect_start_core(
             ASTERISKD_CORE_START_FAILURE_READINESS_PREFLIGHT,
             "readiness preflight failed");
     }
-    if (asteriskd_process_spawn_system(
-            &system->core_spec, &system->core_process, error, sizeof(error)) != 0) {
+    int spawn_result = asteriskd_process_spawn_system(
+        &system->core_spec, &system->core_process, error, sizeof(error));
+    if (system->core_process.access_log_error[0] != '\0') {
+        char message[256U];
+        asteriskd_error_format(message, sizeof(message), "failed to prepare Xray access.log: %s",
+            system->core_process.access_log_error);
+        (void)asteriskd_log_line(&system->logger, ASTERISKD_LOG_LEVEL_WARNING,
+            ASTERISKD_COMPONENT_CORE, ASTERISKD_LOG_EVENT_DIAGNOSTIC, message);
+    }
+    if (spawn_result != 0) {
         return system_core_start_failed(system, ASTERISKD_CORE_START_FAILURE_SPAWN,
             error[0] == '\0' ? "process spawn failed" : error);
     }

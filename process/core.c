@@ -50,6 +50,7 @@ int asteriskd_core_process_spec(
     spec->uid = 0U;
     spec->gid = 3005U;
     spec->output_mode = ASTERISKD_PROCESS_OUTPUT_APPEND_CORE_LOG;
+    spec->prepare_access_log = config->core_type == ASTERISKD_CORE_XRAY;
     const char *asset_key = NULL;
     if (config->core_type == ASTERISKD_CORE_XRAY) {
         asset_key = "XRAY_LOCATION_ASSET";

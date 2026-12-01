@@ -143,24 +143,6 @@ int asteriskd_process_inherit_fd(struct asteriskd_process_spec *spec, int source
     return 0;
 }
 
-static int process_core_log_path(
-    const struct asteriskd_process_spec *spec,
-    char *path,
-    size_t path_size) {
-    if (path != NULL && path_size != 0U) path[0] = '\0';
-    if (spec == NULL || path == NULL || path_size == 0U ||
-        spec->output_mode != ASTERISKD_PROCESS_OUTPUT_APPEND_CORE_LOG) {
-        return ASTERISKD_CONFIG_INVALID;
-    }
-    size_t length = asteriskd_bounded_length(spec->output_path, sizeof(spec->output_path));
-    if (length == 0U || length >= sizeof(spec->output_path) ||
-        spec->output_path[0] != '/' || length >= path_size) {
-        return ASTERISKD_CONFIG_INVALID;
-    }
-    memcpy(path, spec->output_path, length + 1U);
-    return 0;
-}
-
 void asteriskd_process_spec_destroy(struct asteriskd_process_spec *spec) {
     if (spec == NULL) return;
     if (spec->environment != NULL) {
@@ -1152,6 +1134,26 @@ static void system_spawn_close_pipe(int pipe_fds[2U]) {
     pipe_fds[1] = -1;
 }
 
+static int system_spawn_prepare_logs(
+    const struct asteriskd_process_spec *spec,
+    int *output_fd,
+    struct asteriskd_child_process *child,
+    char *error,
+    size_t error_size) {
+    if (spec->prepare_access_log) {
+        char access_path[ASTERISKD_MAX_PATH];
+        if (asteriskd_log_sibling_path(
+                spec->output_path, "access.log", access_path, sizeof(access_path)) != 0) {
+            asteriskd_error_copy(child->access_log_error, sizeof(child->access_log_error),
+                "invalid access log path");
+        } else {
+            (void)asteriskd_log_prepare_file(
+                access_path, child->access_log_error, sizeof(child->access_log_error));
+        }
+    }
+    return asteriskd_log_open_append_fd(spec->output_path, output_fd, error, error_size);
+}
+
 static void system_spawn_close_fd(int *fd) {
     if (fd != NULL && *fd >= 0) (void)close(*fd);
     if (fd != NULL) *fd = -1;
@@ -1191,10 +1193,10 @@ int asteriskd_process_spawn_system(
             system_set_nonblocking(stdout_pipe[0]) != 0 ||
             system_set_nonblocking(stderr_pipe[0]) != 0) goto spawn_failed;
     } else if (spec->output_mode == ASTERISKD_PROCESS_OUTPUT_APPEND_CORE_LOG) {
-        char path[ASTERISKD_MAX_PATH];
-        if (process_core_log_path(spec, path, sizeof(path)) != 0 ||
-            asteriskd_log_open_append_fd(
-                path, &output_fd, error, error_size) != ASTERISKD_LOG_OK) goto spawn_failed;
+        if (system_spawn_prepare_logs(
+                spec, &output_fd, child, error, error_size) != ASTERISKD_LOG_OK) {
+            goto spawn_failed;
+        }
     } else {
         output_fd = open("/dev/null", O_WRONLY | O_CLOEXEC);
         if (output_fd < 0) goto spawn_failed;
