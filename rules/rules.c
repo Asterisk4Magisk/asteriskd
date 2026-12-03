@@ -86,6 +86,52 @@ static int transaction_add_fake_dns(
     return 0;
 }
 
+/*
+ * The stats guard must be the first OUTPUT rule. The plan applies hook groups
+ * in insertion order, so this head-inserting hook is added after the mode
+ * hooks: its "-I 1" runs last and leaves the guard ahead of them. Appending it
+ * would let an earlier ACCEPT bypass the guard.
+ */
+static int transaction_add_stats_guard(
+    struct asteriskd_rule_transaction_plan *plan,
+    const struct asteriskd_config *config) {
+    if (!config->has_stats_api) return 0;
+    static const char *const chain_name = "ASTERISK_STATS4";
+    struct asteriskd_private_chain_group *chain = transaction_add_private_group(
+        plan, ASTERISKD_IP_FAMILY_IPV4, ASTERISKD_IP_TABLE_FILTER,
+        ASTERISKD_CHAIN_STATS_GUARD);
+    if (chain == NULL || chain->name_count >= ASTERISKD_RULE_TRANSACTION_MAX_NAMES) {
+        return ASTERISKD_CONFIG_INVALID;
+    }
+    if (asteriskd_copy_string(chain->names[chain->name_count++],
+            ASTERISKD_MAX_CHAIN_NAME, chain_name) != 0) {
+        return ASTERISKD_CONFIG_INVALID;
+    }
+    struct asteriskd_traffic_hook_group *hook = transaction_add_hook_group(
+        plan, ASTERISKD_IP_FAMILY_IPV4, ASTERISKD_IP_TABLE_FILTER,
+        ASTERISKD_CHAIN_STATS_GUARD, ASTERISKD_RULE_STATS_GUARD_ENTRY);
+    if (hook == NULL) return ASTERISKD_CONFIG_INVALID;
+    return transaction_add_hook(hook, ASTERISKD_BUILTIN_OUTPUT, true,
+        ASTERISKD_HOOK_JUMP, false, chain_name);
+}
+
+static bool stats_guard_is_last_output_head_hook(
+    const struct asteriskd_rule_transaction_plan *plan) {
+    bool seen_guard = false;
+    for (size_t group_index = 0U; group_index < plan->hook_group_count; ++group_index) {
+        const struct asteriskd_traffic_hook_group *group = &plan->hook_groups[group_index];
+        bool guard_group = group->chain_id == ASTERISKD_CHAIN_STATS_GUARD &&
+            group->rule_id == ASTERISKD_RULE_STATS_GUARD_ENTRY;
+        for (size_t hook_index = 0U; hook_index < group->hook_count; ++hook_index) {
+            const struct asteriskd_traffic_hook *hook = &group->hooks[hook_index];
+            if (hook->builtin_chain != ASTERISKD_BUILTIN_OUTPUT || !hook->insert_at_head) continue;
+            if (seen_guard) return false;
+            if (guard_group) seen_guard = true;
+        }
+    }
+    return seen_guard;
+}
+
 int asteriskd_rule_transaction_plan_build(const struct asteriskd_config *config,
     bool has_global_ipv6_address, struct asteriskd_rule_transaction_plan *plan) {
     if (plan != NULL) memset(plan, 0, sizeof(*plan));
@@ -153,6 +199,12 @@ int asteriskd_rule_transaction_plan_build(const struct asteriskd_config *config,
         }
     }
     if (config->enable_fake_dns && transaction_add_fake_dns(plan) != 0) {
+        return ASTERISKD_CONFIG_INVALID;
+    }
+    if (transaction_add_stats_guard(plan, config) != 0) {
+        return ASTERISKD_CONFIG_INVALID;
+    }
+    if (config->has_stats_api && !stats_guard_is_last_output_head_hook(plan)) {
         return ASTERISKD_CONFIG_INVALID;
     }
     plan->hooks_are_last = true;

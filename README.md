@@ -142,8 +142,9 @@ hides this control and publishes it disabled below API 33.
 
 The configuration is strict UTF-8 JSON (`schemaVersion: 7`) with a maximum size
 of 8 MiB. Every object is closed: unknown, duplicate, or missing keys are
-invalid, including keys whose value is nullable. Other schema versions are
-rejected. Validation completes before the logger, state, socket, child, or
+invalid, including keys whose value is nullable. The top-level object also
+accepts one optional trailing `statsApi` member, so configurations published
+before it existed remain valid. Other schema versions are rejected. Validation completes before the logger, state, socket, child, or
 external network effects are created.
 
 Top-level sections are:
@@ -158,6 +159,16 @@ Top-level sections are:
   `wlan+`;
 - nullable `helper` (`hev-socks5-tunnel` or `bpf2socks`);
 - nullable `matcher`, containing only its executable path.
+- optional `statsApi`, a loopback statistics guard for the NG owner:
+  `{"port": <1-65535>, "uid": <nonzero>}`. `uid` must occur in
+  `network.appPolicy.bypassUids`. It creates the IPv4 filter chain
+  `ASTERISK_STATS4`, hooked first into `OUTPUT`, with
+  `-d 127.0.0.1 -p tcp --dport <port> -m owner --uid-owner <uid> -j RETURN`
+  followed by `-d 127.0.0.1 -p tcp --dport <port> -j REJECT
+  --reject-with icmp-port-unreachable`. Omitted or `null` keeps the guard off;
+  core-managed BOX/META modes must not set it. Schema version stays 7: a newer
+  supervisor accepts old configurations, while an older supervisor rejects the
+  unknown key.
 - nullable `runtimeEventReceiver`, an Android component `<package>/<class>`
   (1-255 bytes; package `[A-Za-z0-9_.]`, class `[A-Za-z0-9_.$]`, exactly one
   `/`). On running, paused, stopped and failed events the supervisor runs
