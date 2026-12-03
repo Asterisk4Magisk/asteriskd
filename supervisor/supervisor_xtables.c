@@ -869,6 +869,28 @@ static int system_populate_private_chain(
         }
         return -1;
     }
+    if (group->chain_id == ASTERISKD_CHAIN_STATS_GUARD) {
+        const struct asteriskd_config *config = &system->loaded_config.config;
+        if (!config->has_stats_api) return -1;
+        char port[6];
+        char uid[11];
+        (void)snprintf(port, sizeof(port), "%u", (unsigned)config->stats_api_port);
+        (void)snprintf(uid, sizeof(uid), "%u", (unsigned)config->stats_api_uid);
+        const char *allow[] = {
+            "-d", "127.0.0.1/32", "-p", "tcp", "-m", "tcp", "--dport", port,
+            "-m", "owner", "--uid-owner", uid, "-j", "RETURN",
+        };
+        const char *reject[] = {
+            "-d", "127.0.0.1/32", "-p", "tcp", "-m", "tcp", "--dport", port,
+            "-j", "REJECT", "--reject-with", "icmp-port-unreachable",
+        };
+        if (asteriskd_supervisor_xtables_zero(system, ASTERISKD_IP_FAMILY_IPV4,
+                ASTERISKD_IP_TABLE_FILTER, "-A", chain, allow,
+                sizeof(allow) / sizeof(allow[0])) != 0) return -1;
+        return asteriskd_supervisor_xtables_zero(system, ASTERISKD_IP_FAMILY_IPV4,
+            ASTERISKD_IP_TABLE_FILTER, "-A", chain, reject,
+            sizeof(reject) / sizeof(reject[0]));
+    }
     if (group->chain_id == ASTERISKD_CHAIN_FAKE_DNS) {
         const char *pool = system->loaded_config.config.fake_dns_ipv4_pool;
         const char *arguments[10U];

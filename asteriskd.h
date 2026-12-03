@@ -412,6 +412,9 @@ struct asteriskd_config {
     uint16_t transparent_port;
     bool has_tunnel_name;
     char tunnel_name[ASTERISKD_MAX_TUNNEL_NAME];
+    bool has_stats_api;
+    uint16_t stats_api_port;
+    uint32_t stats_api_uid;
     struct asteriskd_matcher_config matcher;
     struct asteriskd_helper_config helper;
     struct asteriskd_service_control_config service_control;
@@ -1012,6 +1015,7 @@ enum asteriskd_chain_id {
     ASTERISKD_CHAIN_FAKE_DNS,
     ASTERISKD_CHAIN_LOCAL_BYPASS,
     ASTERISKD_CHAIN_HOTSPOT,
+    ASTERISKD_CHAIN_STATS_GUARD,
     ASTERISKD_CHAIN_COUNT,
 };
 
@@ -1022,6 +1026,7 @@ enum asteriskd_rule_id {
     ASTERISKD_RULE_FAKE_DNS_ENTRY,
     ASTERISKD_RULE_LOCAL_BYPASS_ENTRY,
     ASTERISKD_RULE_HOTSPOT_ENTRY,
+    ASTERISKD_RULE_STATS_GUARD_ENTRY,
     ASTERISKD_RULE_COUNT,
 };
 

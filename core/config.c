@@ -123,6 +123,46 @@ static int object_fields(
     return 0;
 }
 
+/*
+ * Like object_fields(), but the last name_count - required_count names may be absent.
+ * Used for optional root members added after the original closed schema.
+ */
+static int object_fields_optional(
+    const struct asteriskd_json_document *document,
+    size_t object,
+    const char *const *names,
+    size_t name_count,
+    size_t required_count,
+    size_t *values) {
+    if (document->tokens[object].type != ASTERISKD_JSON_OBJECT || name_count > 64U ||
+        required_count > name_count) return -1;
+    for (size_t index = 0U; index < name_count; ++index) values[index] = TOKEN_NONE;
+    size_t cursor = object + 1U;
+    size_t pairs = 0U;
+    while (true) {
+        size_t key = next_direct(document, object, cursor);
+        if (key == TOKEN_NONE) break;
+        size_t value = next_direct(document, object, key + 1U);
+        if (value == TOKEN_NONE || document->tokens[key].type != ASTERISKD_JSON_STRING) return -1;
+        size_t field = TOKEN_NONE;
+        for (size_t index = 0U; index < name_count; ++index) {
+            if (token_equals(document, key, names[index])) {
+                field = index;
+                break;
+            }
+        }
+        if (field == TOKEN_NONE || values[field] != TOKEN_NONE) return -1;
+        values[field] = value;
+        ++pairs;
+        cursor = value + 1U;
+    }
+    if (pairs < required_count || document->tokens[object].child_count != pairs) return -1;
+    for (size_t index = 0U; index < required_count; ++index) {
+        if (values[index] == TOKEN_NONE) return -1;
+    }
+    return 0;
+}
+
 static int find_field(
     const struct asteriskd_json_document *document,
     size_t object,
@@ -147,6 +187,7 @@ static int copy_string(
     size_t token_index,
     char *out,
     size_t out_size) {
+    if (token_index >= document->token_count) return -1;
     const struct asteriskd_json_token *token = &document->tokens[token_index];
     if (token->type != ASTERISKD_JSON_STRING || out_size == 0U) return -1;
     size_t output = 0U;
@@ -229,6 +270,7 @@ static int copy_string(
 }
 
 static int parse_bool(const struct asteriskd_json_document *document, size_t token, bool *out) {
+    if (token >= document->token_count) return -1;
     if (document->tokens[token].type == ASTERISKD_JSON_TRUE) {
         *out = true;
         return 0;
@@ -244,6 +286,7 @@ static int parse_u32(
     const struct asteriskd_json_document *document,
     size_t token_index,
     uint32_t *out) {
+    if (token_index >= document->token_count) return -1;
     const struct asteriskd_json_token *token = &document->tokens[token_index];
     if (token->type != ASTERISKD_JSON_NUMBER || token->end <= token->start) return -1;
     uint64_t value = 0U;
@@ -1026,6 +1069,16 @@ static int validate_cross_fields(struct asteriskd_config *config) {
         (config->mode == ASTERISKD_MODE_BPF2SOCKS && config->helper.type != ASTERISKD_HELPER_BPF2SOCKS) ||
         ((config->mode == ASTERISKD_MODE_TPROXY || config->mode == ASTERISKD_MODE_TUN || config->mode == ASTERISKD_MODE_EBPF) && config->helper.type != ASTERISKD_HELPER_NONE)) return -1;
     if (config->matcher.enabled && !(config->mode == ASTERISKD_MODE_TPROXY || config->mode == ASTERISKD_MODE_TUN2SOCKS)) return -1;
+    if (config->has_stats_api) {
+        bool bypassed = false;
+        for (size_t index = 0U; index < config->bypass_uid_count; ++index) {
+            if (config->bypass_uids[index] == config->stats_api_uid) {
+                bypassed = true;
+                break;
+            }
+        }
+        if (!bypassed) return -1;
+    }
     bool direct_consumer = config->matcher.enabled ^ (config->mode == ASTERISKD_MODE_BPF2SOCKS);
     if (config->has_direct_cidr_paths && !direct_consumer) return -1;
     if (config->helper.type == ASTERISKD_HELPER_HEV_SOCKS5_TUNNEL) {
@@ -1042,7 +1095,7 @@ static int validate_cross_fields(struct asteriskd_config *config) {
          config->bypass_private_cidr_count != 0U || config->app_policy_mode != ASTERISKD_APP_POLICY_GLOBAL ||
          config->uid_count != 0U || config->bypass_uid_count != 0U || config->has_direct_cidr_paths ||
          config->matcher.enabled || config->helper.type != ASTERISKD_HELPER_NONE ||
-         config->has_transparent_port ||
+         config->has_transparent_port || config->has_stats_api ||
          (config->mode == ASTERISKD_MODE_EBPF && config->has_tunnel_name))) return -1;
     return 0;
 }
@@ -1099,6 +1152,21 @@ static bool component_name_is_valid(const char *value) {
     return has_slash && slash > 0U && slash + 1U < length && length < ASTERISKD_MAX_COMPONENT_NAME;
 }
 
+static int parse_stats_api(const struct asteriskd_json_document *document,
+    size_t token, struct asteriskd_config *config) {
+    static const char *const names[] = {"port", "uid"};
+    size_t values[2];
+    if (token == TOKEN_NONE || document->tokens[token].type == ASTERISKD_JSON_NULL) return 0;
+    if (document->tokens[token].type != ASTERISKD_JSON_OBJECT ||
+        object_fields(document, token, names, 2U, values) != 0 ||
+        parse_port(document, values[0], &config->stats_api_port) != 0) return -1;
+    uint32_t uid = 0U;
+    if (parse_u32(document, values[1], &uid) != 0 || uid == 0U) return -1;
+    config->stats_api_uid = uid;
+    config->has_stats_api = true;
+    return 0;
+}
+
 static int parse_runtime_event_receiver(const struct asteriskd_json_document *document,
     size_t token, struct asteriskd_config *config) {
     if (document->tokens[token].type == ASTERISKD_JSON_NULL) return 0;
@@ -1123,12 +1191,12 @@ static int config_parse(
     static const char *const root_names[] = {
         "schemaVersion", "owner", "coreType", "coreExecutablePath", "coreConfigPath", "statePath",
         "logPath", "mode", "core", "network", "modeOptions", "matcher", "helper", "serviceControl", "dnsEnhancement",
-        "runtimeEventReceiver",
+        "runtimeEventReceiver", "statsApi",
     };
     static const char *const owners[] = {"asteriskng", "asteriskbox", "asteriskmeta"};
     static const char *const cores[] = {"xray", "sing-box", "mihomo"};
     static const char *const modes[] = {"tproxy", "tun", "tun2socks", "bpf2socks", "ebpf"};
-    size_t values[16];
+    size_t values[17];
     size_t schema_token = TOKEN_NONE;
     uint32_t schema = 0U;
     int owner = 0, core = 0, mode = 0;
@@ -1136,7 +1204,7 @@ static int config_parse(
         find_field(&document, 0U, "schemaVersion", &schema_token) != 0 ||
         parse_u32(&document, schema_token, &schema) != 0 ||
         schema != ASTERISKD_CONFIG_VERSION ||
-        object_fields(&document, 0U, root_names, 16U, values) != 0 ||
+        object_fields_optional(&document, 0U, root_names, 17U, 16U, values) != 0 ||
         copy_string(&document, values[3], config->core_executable_path, sizeof(config->core_executable_path)) != 0 || !path_is_normal(config->core_executable_path) ||
         copy_string(&document, values[4], config->core_config_path, sizeof(config->core_config_path)) != 0 || !path_is_normal(config->core_config_path) ||
         copy_string(&document, values[5], config->state_path, sizeof(config->state_path)) != 0 || !path_is_normal(config->state_path) ||
@@ -1157,6 +1225,7 @@ static int config_parse(
     if (result == 0) result = parse_service_control(&document, values[13], &config->service_control);
     if (result == 0) result = parse_dns_enhancement(&document, values[14], config);
     if (result == 0) result = parse_runtime_event_receiver(&document, values[15], config);
+    if (result == 0) result = parse_stats_api(&document, values[16], config);
     if (result == ASTERISKD_CONFIG_NO_MEMORY) goto no_memory;
     if (result != 0 || validate_cross_fields(config) != 0) goto invalid;
     if (!supported(config)) {
