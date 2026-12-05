@@ -162,7 +162,7 @@ Top-level sections are:
 - optional `statsApi`, a loopback statistics guard for the NG owner:
   `{"port": <1-65535>, "uid": <nonzero>}`. `uid` must occur in
   `network.appPolicy.bypassUids`. It creates the IPv4 filter chain
-  `ASTERISK_STATS4`, hooked first into `OUTPUT`, with
+  `ASTERISK_XRAY_STATS4`, hooked first into `OUTPUT`, with
   `-d 127.0.0.1 -p tcp --dport <port> -m owner --uid-owner <uid> -j RETURN`
   followed by `-d 127.0.0.1 -p tcp --dport <port> -j REJECT
   --reject-with icmp-port-unreachable`. Omitted or `null` keeps the guard off;
