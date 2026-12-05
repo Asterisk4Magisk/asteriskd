@@ -1444,6 +1444,7 @@ static int system_effect_remove_rules(void *opaque) {
         char error[128U];
         if (asteriskd_supervisor_reconcile_remove_tc_filters(
                 system, error, sizeof(error)) != 0) {
+            asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_RULES, error);
             return -1;
         }
     }

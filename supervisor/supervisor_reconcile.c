@@ -669,6 +669,17 @@ static int system_prepare_owned_tc_identity(
     return 0;
 }
 
+static int system_reconcile_tc_filter_failure(
+    struct asteriskd_system_supervisor *system, const char *interface_name,
+    const char *direction, const char *stage) {
+    char detail[160U];
+    (void)snprintf(detail, sizeof(detail),
+        "owned TC filter cleanup incomplete: interface=%s direction=%s stage=%s",
+        interface_name, direction, stage);
+    asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_RULES, detail);
+    return -1;
+}
+
 static int system_reconcile_tc_filter(
     struct asteriskd_system_supervisor *system,
     const char *interface_name,
@@ -678,10 +689,11 @@ static int system_reconcile_tc_filter(
     bool remove) {
     struct asteriskd_tc_filter_resource filter;
     enum asteriskd_rules_slot_state state = ASTERISKD_RULES_SLOT_FOREIGN;
-    const char *direction_name;
+    const char *direction_name = asteriskd_supervisor_tc_direction(direction);
     const char *arguments[10U];
     int exit_status = -1;
 
+    if (direction_name == NULL) return -1;
     memset(&filter, 0, sizeof(filter));
     filter.interface_index = interface_index;
     filter.direction = direction;
@@ -691,13 +703,18 @@ static int system_reconcile_tc_filter(
         : ASTERISKD_FILTER_HOTSPOT_EGRESS;
     if (snprintf(filter.interface_name, sizeof(filter.interface_name),
             "%s", interface_name) <= 0 ||
-        asteriskd_supervisor_expected_tc_netlink_probe(system, &filter, &state) != 0) return -1;
+        asteriskd_supervisor_expected_tc_netlink_probe(system, &filter, &state) != 0) {
+        return system_reconcile_tc_filter_failure(system, interface_name, direction_name, "probe");
+    }
     if (state == ASTERISKD_RULES_SLOT_ABSENT ||
         state == ASTERISKD_RULES_SLOT_FOREIGN) return 0;
-    if (!remove) return -1;
+    if (!remove) {
+        return system_reconcile_tc_filter_failure(system, interface_name, direction_name, "verify-absent");
+    }
+    if (if_nametoindex(interface_name) != interface_index) {
+        return system_reconcile_tc_filter_failure(system, interface_name, direction_name, "ifindex");
+    }
 
-    direction_name = asteriskd_supervisor_tc_direction(direction);
-    if (direction_name == NULL) return -1;
     arguments[0] = "filter";
     arguments[1] = "del";
     arguments[2] = "dev";
@@ -710,45 +727,42 @@ static int system_reconcile_tc_filter(
     arguments[9] = "bpf";
     if (asteriskd_supervisor_tc_command(system, arguments,
             sizeof(arguments) / sizeof(arguments[0]),
-            false, &exit_status) != 0 || exit_status != 0 ||
-        asteriskd_supervisor_expected_tc_netlink_probe(system, &filter, &state) != 0 ||
-        state != ASTERISKD_RULES_SLOT_ABSENT) return -1;
+            false, &exit_status) != 0 || exit_status != 0) {
+        return system_reconcile_tc_filter_failure(system, interface_name, direction_name, "delete");
+    }
+    if (asteriskd_supervisor_expected_tc_netlink_probe(system, &filter, &state) != 0 ||
+        state != ASTERISKD_RULES_SLOT_ABSENT) {
+        return system_reconcile_tc_filter_failure(system, interface_name, direction_name, "verify-delete");
+    }
     return 0;
 }
 
 static int system_reconcile_tc_filters(
     struct asteriskd_system_supervisor *system, bool remove) {
-    DIR *directory = opendir("/sys/class/net");
-    struct dirent *entry;
     int result = asterisk_udp6_recovery_reconcile(remove);
 
-    if (directory == NULL) return -1;
-    while ((entry = readdir(directory)) != NULL) {
-        uint32_t interface_index;
-        size_t length = strnlen(
-            entry->d_name, ASTERISKD_MAX_INTERFACE_NAME);
-
-        if (strcmp(entry->d_name, ".") == 0 ||
-            strcmp(entry->d_name, "..") == 0) continue;
-        if (length == 0U || length >= ASTERISKD_MAX_INTERFACE_NAME) {
-            result = -1;
-            continue;
-        }
-        interface_index = if_nametoindex(entry->d_name);
-        if (interface_index == 0U) {
-            result = -1;
-            continue;
-        }
-        if (system_reconcile_tc_filter(system, entry->d_name, interface_index,
+    if (result != 0) {
+        (void)system_reconcile_tc_filter_failure(system, "lo", "ingress/egress", "udp6-recovery");
+    }
+    // The sysfs network class also contains attributes such as bonding_masters.
+    struct if_nameindex *interfaces = if_nameindex();
+    if (interfaces == NULL) {
+        char detail[96U];
+        (void)snprintf(detail, sizeof(detail), "TC interface enumeration failed: errno=%d", errno);
+        asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_RULES, detail);
+        return -1;
+    }
+    for (const struct if_nameindex *link = interfaces; link->if_index != 0U; ++link) {
+        if (system_reconcile_tc_filter(system, link->if_name, link->if_index,
                 ASTERISKD_TC_DIRECTION_INGRESS,
                 ASTERISKD_PROGRAM_BPF2SOCKS_INGRESS, remove) != 0) result = -1;
-        if (system_reconcile_tc_filter(system, entry->d_name, interface_index,
+        if (system_reconcile_tc_filter(system, link->if_name, link->if_index,
                 ASTERISKD_TC_DIRECTION_EGRESS,
                 ASTERISKD_PROGRAM_BPF2SOCKS_EGRESS, remove) != 0) {
             result = -1;
         }
     }
-    if (closedir(directory) != 0) result = -1;
+    if_freenameindex(interfaces);
     return result;
 }
 

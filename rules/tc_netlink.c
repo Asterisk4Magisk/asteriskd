@@ -132,17 +132,22 @@ static int decode_expected_tc_filter_message(
     }
     struct route_attribute_view attributes[17U];
     if (route_attributes(bytes + sizeof(message), length - sizeof(message),
-            attributes, sizeof(attributes) / sizeof(attributes[0])) != 0 ||
-        attributes[1U].data == NULL || attributes[2U].data == NULL) return -1;
+            attributes, sizeof(attributes) / sizeof(attributes[0])) != 0) return -1;
+    char kind[16U];
+    uint32_t chain = 0U;
+    if (!attribute_string(&attributes[1U], kind, sizeof(kind)) ||
+        (attributes[11U].data != NULL && !attribute_u32(&attributes[11U], &chain))) return -1;
+    if (strcmp(kind, "bpf") != 0) {
+        *state = ASTERISKD_RULES_SLOT_FOREIGN;
+        return 0;
+    }
+
+    if (attributes[2U].data == NULL) return -1;
     for (size_t type = 1U; type < sizeof(attributes) / sizeof(attributes[0]); ++type) {
         if (attributes[type].data == NULL) continue;
         if (type != 1U && type != 2U && type != 3U && type != 7U &&
             type != 9U && type != 11U && type != 12U) return -1;
     }
-    char kind[8U];
-    uint32_t chain = 0U;
-    if (!attribute_string(&attributes[1U], kind, sizeof(kind)) ||
-        (attributes[11U].data != NULL && !attribute_u32(&attributes[11U], &chain))) return -1;
 
     struct route_attribute_view options[12U];
     if (route_attributes(attributes[2U].data, attributes[2U].length,
@@ -163,7 +168,7 @@ static int decode_expected_tc_filter_message(
         !attribute_u32(&options[11U], &object_id)) return -1;
     bool flags_gen_valid = (flags_gen & ~UINT32_C(0xf)) == 0U &&
         (flags_gen & UINT32_C(0xc)) != UINT32_C(0xc);
-    bool exact = strcmp(kind, "bpf") == 0 && chain == 0U && flags_gen_valid &&
+    bool exact = chain == 0U && flags_gen_valid &&
         strcmp(bpf_name, expectation->bpf_name) == 0 &&
         flags == expectation->bpf_flags &&
         (flags_gen & expectation->bpf_flags_gen_mask) == expectation->bpf_flags_gen &&
