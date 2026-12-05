@@ -96,7 +96,7 @@ static int transaction_add_stats_guard(
     struct asteriskd_rule_transaction_plan *plan,
     const struct asteriskd_config *config) {
     if (!config->has_stats_api) return 0;
-    static const char *const chain_name = "ASTERISK_STATS4";
+    static const char *const chain_name = "ASTERISK_XRAY_STATS4";
     struct asteriskd_private_chain_group *chain = transaction_add_private_group(
         plan, ASTERISKD_IP_FAMILY_IPV4, ASTERISKD_IP_TABLE_FILTER,
         ASTERISKD_CHAIN_STATS_GUARD);
