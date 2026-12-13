@@ -6,9 +6,6 @@
 #if defined(__ANDROID__)
 /* A `cmd` stuck early in boot must not hold the control socket, a lock or the signalfd. */
 static void notify_close_inherited_descriptors(void) {
-#ifdef __NR_close_range
-    if (syscall(__NR_close_range, 3U, ~0U, 0U) == 0) return;
-#endif
     DIR *directory = opendir("/proc/self/fd");
     if (directory == NULL) return;
     int directory_fd = dirfd(directory);
