@@ -506,6 +506,8 @@ int asteriskd_json_parse(const char *, size_t, struct asteriskd_json_document *,
 void asteriskd_json_document_destroy(struct asteriskd_json_document *);
 bool asteriskd_interface_selector_valid(const char *);
 bool asteriskd_interface_matches_selector(const char *, const char *);
+bool asteriskd_interface_name_valid(const char *);
+bool asteriskd_interface_base_name(const char *, char [ASTERISKD_MAX_INTERFACE_NAME]);
 
 struct asteriskd_runtime_directory {
     int fd;

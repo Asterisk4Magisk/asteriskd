@@ -5,20 +5,8 @@
 #include <string.h>
 
 static bool interface_name_valid(const char *name) {
-    if (name == NULL) return false;
-    size_t length = strnlen(name, ASTERISKD_MAX_INTERFACE_NAME);
-    if (length == 0U || length >= ASTERISKD_MAX_INTERFACE_NAME ||
-        strcmp(name, ".") == 0 || strcmp(name, "..") == 0 ||
-        strcmp(name, "all") == 0 || strcmp(name, "default") == 0 ||
-        strcmp(name, "lo") == 0) return false;
-    for (size_t index = 0U; index < length; ++index) {
-        unsigned char value = (unsigned char)name[index];
-        if (!((value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z') ||
-              (value >= '0' && value <= '9') || value == '_' || value == '-' || value == '.')) {
-            return false;
-        }
-    }
-    return true;
+    return asteriskd_interface_name_valid(name) && strcmp(name, "all") != 0 &&
+        strcmp(name, "default") != 0 && strcmp(name, "lo") != 0;
 }
 
 static bool slot_valid(enum asteriskd_tc_slot_state slot) {

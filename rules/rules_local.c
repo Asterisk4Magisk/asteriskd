@@ -17,20 +17,6 @@ struct binary_address {
     unsigned char bytes[16U];
 };
 
-static bool interface_name_valid(const char *name) {
-    size_t length = name == NULL ? 0U : strnlen(name, ASTERISKD_MAX_INTERFACE_NAME);
-    if (length == 0U || length >= ASTERISKD_MAX_INTERFACE_NAME ||
-        strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return false;
-    for (size_t index = 0U; index < length; ++index) {
-        unsigned char byte = (unsigned char)name[index];
-        if (!((byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') ||
-              (byte >= '0' && byte <= '9') || byte == '_' || byte == '-' || byte == '.')) {
-            return false;
-        }
-    }
-    return true;
-}
-
 static bool excluded_interface(const struct asteriskd_config *config, const char *name) {
     if (strcmp(name, "all") == 0 || strcmp(name, "default") == 0 || strcmp(name, "lo") == 0) {
         return true;
@@ -80,17 +66,25 @@ int asteriskd_local_address_set_build(
         calloc(candidate_count, sizeof(*desired));
     if (candidate_count != 0U && desired == NULL) {
         memset(set, 0, sizeof(*set));
+        asteriskd_error_copy(error, error_capacity, "local address allocation failed");
         return ASTERISKD_CONFIG_NO_MEMORY;
     }
     size_t length = family == ASTERISKD_ADDRESS_IPV4 ? 4U : 16U;
     int native_family = family == ASTERISKD_ADDRESS_IPV4 ? AF_INET : AF_INET6;
     size_t desired_count = 0U;
     for (size_t index = 0U; index < candidate_count; ++index) {
-        if (!interface_name_valid(candidates[index].interface_name)) goto invalid;
-        if (excluded_interface(config, candidates[index].interface_name)) continue;
+        char name[ASTERISKD_MAX_INTERFACE_NAME];
+        if (!asteriskd_interface_base_name(candidates[index].interface_name, name)) {
+            asteriskd_error_copy(error, error_capacity, "invalid local interface name");
+            goto invalid;
+        }
+        if (excluded_interface(config, name)) continue;
         struct binary_address address;
         memset(&address, 0, sizeof(address));
-        if (inet_pton(native_family, candidates[index].address, address.bytes) != 1) goto invalid;
+        if (inet_pton(native_family, candidates[index].address, address.bytes) != 1) {
+            asteriskd_error_copy(error, error_capacity, "invalid local interface address");
+            goto invalid;
+        }
         if (unspecified(address.bytes, length) || multicast(family, address.bytes)) continue;
         desired[desired_count++] = address;
     }
@@ -100,17 +94,19 @@ int asteriskd_local_address_set_build(
         if (unique_count != 0U &&
             memcmp(&desired[index], &desired[unique_count - 1U], sizeof(*desired)) == 0) continue;
         if (unique_count >= ASTERISKD_MAX_ADDRESSES) {
-            free(desired);
-            memset(set, 0, sizeof(*set));
-            asteriskd_error_copy(error, error_capacity, "too many local addresses");
-            return ASTERISKD_CONFIG_INVALID;
+            asteriskd_error_format(error, error_capacity,
+                "too many unique local addresses: limit=%u", ASTERISKD_MAX_ADDRESSES);
+            goto invalid;
         }
         if (unique_count != index) desired[unique_count] = desired[index];
         ++unique_count;
     }
     for (size_t index = 0U; index < unique_count; ++index) {
         if (inet_ntop(native_family, desired[index].bytes,
-            set->values[index], sizeof(set->values[index])) == NULL) goto invalid;
+                set->values[index], sizeof(set->values[index])) == NULL) {
+            asteriskd_error_copy(error, error_capacity, "local address formatting failed");
+            goto invalid;
+        }
     }
     set->count = unique_count;
     free(desired);
@@ -119,7 +115,6 @@ int asteriskd_local_address_set_build(
 invalid:
     free(desired);
     memset(set, 0, sizeof(*set));
-    asteriskd_error_copy(error, error_capacity, "invalid local interface address");
     return ASTERISKD_CONFIG_INVALID;
 }
 

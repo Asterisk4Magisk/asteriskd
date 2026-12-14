@@ -320,26 +320,13 @@ static bool path_is_normal(const char *path) {
     return true;
 }
 
-static bool interface_is_valid(const char *value, bool prefix) {
-    size_t length = strlen(value);
-    if (length == 0U || length >= ASTERISKD_MAX_INTERFACE_NAME || (prefix && length == 1U && value[0] == '+')) return false;
-    for (size_t index = 0U; index < length; ++index) {
-        char ch = value[index];
-        if (prefix && ch == '+' && index + 1U == length) continue;
-        if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
-              (ch >= '0' && ch <= '9') || ch == '_' || ch == '.' || ch == '-')) return false;
-    }
-    return true;
-}
-
 static int parse_string_array(
     const struct asteriskd_json_document *document,
     size_t array,
     char *out,
     size_t stride,
     size_t maximum,
-    bool interfaces,
-    bool prefixes,
+    bool (*valid)(const char *),
     size_t *count) {
     if (document->tokens[array].type != ASTERISKD_JSON_ARRAY ||
         document->tokens[array].child_count > maximum) return -1;
@@ -350,7 +337,7 @@ static int parse_string_array(
         if (token == TOKEN_NONE) break;
         char *destination = out + *count * stride;
         if (copy_string(document, token, destination, stride) != 0 ||
-            (interfaces && !interface_is_valid(destination, prefixes))) return -1;
+            (valid != NULL && !valid(destination))) return -1;
         for (size_t previous = 0U; previous < *count; ++previous) {
             if (strcmp(destination, out + previous * stride) == 0) return -1;
         }
@@ -653,14 +640,19 @@ static int parse_network(
         config->has_fake_dns_ipv4_pool = true;
         if (copy_string(document, values[4], config->fake_dns_ipv4_pool, sizeof(config->fake_dns_ipv4_pool)) != 0) return -1;
     }
-    if (parse_string_array(document, values[5], (char *)config->ignored_interfaces, ASTERISKD_MAX_INTERFACE_NAME, ASTERISKD_MAX_INTERFACES, false, false, &config->ignored_interface_count) != 0) return -1;
-    for (size_t index = 0U; index < config->ignored_interface_count; ++index) {
-        if (!asteriskd_interface_selector_valid(config->ignored_interfaces[index])) return -1;
-    }
-    if (parse_string_array(document, values[6], (char *)config->virtual_interfaces, ASTERISKD_MAX_INTERFACE_NAME, ASTERISKD_MAX_INTERFACES, true, false, &config->virtual_interface_count) != 0 ||
-        parse_string_array(document, values[7], (char *)config->hotspot_interfaces, ASTERISKD_MAX_INTERFACE_NAME, ASTERISKD_MAX_INTERFACES, true, true, &config->hotspot_interface_count) != 0 ||
-        parse_string_array(document, values[8], (char *)config->proxy_private_cidrs, ASTERISKD_MAX_CIDR, ASTERISKD_MAX_CIDRS, false, false, &config->proxy_private_cidr_count) != 0 ||
-        parse_string_array(document, values[9], (char *)config->bypass_private_cidrs, ASTERISKD_MAX_CIDR, ASTERISKD_MAX_CIDRS, false, false, &config->bypass_private_cidr_count) != 0 ||
+    if (parse_string_array(document, values[5], (char *)config->ignored_interfaces,
+            ASTERISKD_MAX_INTERFACE_NAME, ASTERISKD_MAX_INTERFACES,
+            asteriskd_interface_selector_valid, &config->ignored_interface_count) != 0 ||
+        parse_string_array(document, values[6], (char *)config->virtual_interfaces,
+            ASTERISKD_MAX_INTERFACE_NAME, ASTERISKD_MAX_INTERFACES,
+            asteriskd_interface_name_valid, &config->virtual_interface_count) != 0 ||
+        parse_string_array(document, values[7], (char *)config->hotspot_interfaces,
+            ASTERISKD_MAX_INTERFACE_NAME, ASTERISKD_MAX_INTERFACES,
+            asteriskd_interface_selector_valid, &config->hotspot_interface_count) != 0 ||
+        parse_string_array(document, values[8], (char *)config->proxy_private_cidrs,
+            ASTERISKD_MAX_CIDR, ASTERISKD_MAX_CIDRS, NULL, &config->proxy_private_cidr_count) != 0 ||
+        parse_string_array(document, values[9], (char *)config->bypass_private_cidrs,
+            ASTERISKD_MAX_CIDR, ASTERISKD_MAX_CIDRS, NULL, &config->bypass_private_cidr_count) != 0 ||
         config->proxy_private_cidr_count + config->bypass_private_cidr_count > ASTERISKD_MAX_CIDRS ||
         validate_cidr_array(config->proxy_private_cidrs, config->proxy_private_cidr_count) != 0 ||
         validate_cidr_array(config->bypass_private_cidrs, config->bypass_private_cidr_count) != 0) return -1;
@@ -874,7 +866,7 @@ static int parse_mode_options(
     if (document->tokens[values[1]].type != ASTERISKD_JSON_NULL) {
         config->has_tunnel_name = true;
         if (copy_string(document, values[1], config->tunnel_name, sizeof(config->tunnel_name)) != 0 ||
-            !interface_is_valid(config->tunnel_name, false)) return -1;
+            !asteriskd_interface_name_valid(config->tunnel_name)) return -1;
     }
     return 0;
 }
@@ -930,7 +922,8 @@ static int parse_hev(
         strcmp(hev->socks_host, "127.0.0.1") != 0 ||
         parse_port(document, values[3], &hev->socks_port) != 0 ||
         copy_string(document, values[4], hev->tunnel_name, sizeof(hev->tunnel_name)) != 0 ||
-        !interface_is_valid(hev->tunnel_name, false) ||
+        !asteriskd_interface_selector_valid(hev->tunnel_name) ||
+        hev->tunnel_name[strlen(hev->tunnel_name) - 1U] == '+' ||
         parse_u32(document, values[5], &hev->mtu) != 0 || hev->mtu < 576U || hev->mtu > 65535U ||
         copy_string(document, values[6], hev->ipv4_address, sizeof(hev->ipv4_address)) != 0 ||
         strchr(hev->ipv4_address, '/') != NULL ||

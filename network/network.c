@@ -207,18 +207,6 @@ static size_t align4(size_t value) {
     return (value + 3U) & ~((size_t)3U);
 }
 
-static bool interface_name_valid(const char *name) {
-    size_t length = name == NULL ? 0U : strnlen(name, ASTERISKD_MAX_INTERFACE_NAME);
-    if (length == 0U || length >= ASTERISKD_MAX_INTERFACE_NAME ||
-        strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return false;
-    for (size_t index = 0U; index < length; ++index) {
-        unsigned char byte = (unsigned char)name[index];
-        if (!((byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') ||
-              (byte >= '0' && byte <= '9') || byte == '_' || byte == '.' || byte == '-')) return false;
-    }
-    return true;
-}
-
 static bool hotspot_interface(const struct asteriskd_config *config, const char *name) {
     for (size_t index = 0U; index < config->hotspot_interface_count; ++index) {
         if (asteriskd_interface_matches_selector(
@@ -397,7 +385,8 @@ static int record_address_message(
     char interface_name[ASTERISKD_MAX_INTERFACE_NAME];
     memset(interface_name, 0, sizeof(interface_name));
     if (runtime->backend->interface_name(runtime->backend->context, interface_index,
-            interface_name, sizeof(interface_name)) != 0 || !interface_name_valid(interface_name)) return -1;
+            interface_name, sizeof(interface_name)) != 0 ||
+        !asteriskd_interface_name_valid(interface_name)) return -1;
     const unsigned char *attributes = info + 8U;
     size_t attributes_length = message_length - sizeof(struct network_nlmsg_header) - 8U;
     const unsigned char *address = NULL;
@@ -465,7 +454,7 @@ static int record_link_message(
             (uint32_t)signed_index, interface_name, sizeof(interface_name)) != 0) {
         return -1;
     }
-    if (!interface_name_valid(interface_name)) return -1;
+    if (!asteriskd_interface_name_valid(interface_name)) return -1;
     if (message_type == ASTERISKD_RTM_NEWLINK && runtime->config->disable_system_ipv6 &&
         guarded_network(runtime, interface_name, (uint32_t)signed_index) != NULL) {
         int security = enforce_ipv6_security(
@@ -648,7 +637,7 @@ static int parse_netd_rule(
             return -1;
         }
         memcpy(rule->interface_name, oif, length);
-        if (!interface_name_valid(rule->interface_name)) return -1;
+        if (!asteriskd_interface_name_valid(rule->interface_name)) return -1;
         rule->kind = NETD_RULE_OUTPUT;
         return 0;
     }
