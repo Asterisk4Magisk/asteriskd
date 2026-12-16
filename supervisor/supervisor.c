@@ -357,7 +357,9 @@ static int system_runtime_prepare(
             ASTERISKD_POLL_TC_NETLINK, 0U,
             system->tc_netlink_sequence) != 0) return -1;
     uint64_t network_deadline = 0U;
-    if (system->network_opened &&
+    if (system->ipv6_initial_sync && system->state.phase == ASTERISKD_PHASE_RUNNING) {
+        system_runtime_min_deadline(deadline, 0U);
+    } else if (system->network_opened &&
         asteriskd_network_next_deadline(&system->network, &network_deadline)) {
         system_runtime_min_deadline(deadline, network_deadline);
     }
@@ -654,10 +656,19 @@ static int system_runtime_expire(
                 &system->network, (uint64_t)now, &batch, &integrity_loss) != 0) {
             asteriskd_supervisor_runtime_fatal(delta, ASTERISKD_COMPONENT_NETWORK,
                 "network debounce failed");
-        } else {
+        } else if (batch.count || integrity_loss) {
+            // Multiple deltas may be queued during a child action. A real
+            // network change takes precedence until it has been processed.
+            if (integrity_loss || batch.truncated) system->network.full_reconcile_pending = true;
+            for (size_t i = 0U; i < batch.count; ++i)
+                if (!batch.events[i].fallback_address) system->network.full_reconcile_pending = true;
             delta->flags |= ASTERISKD_DELTA_RECONCILE_DUE;
-            (void)integrity_loss;
+        } else {
+            asteriskd_supervisor_ipv6_fallback_sync(system);
         }
+    } else if (system->ipv6_initial_sync) {
+        // Pending interface changes keep their own debounce deadline.
+        asteriskd_supervisor_ipv6_fallback_sync(system);
     }
     uint64_t wifi_deadline = 0U;
     if (system->wifi_monitor_opened &&
@@ -1121,6 +1132,12 @@ static int system_effect_reconcile(void *opaque, bool *active,
     struct asteriskd_system_supervisor *system = opaque;
     if (active == NULL || generation == NULL || categories == NULL ||
         !system->rules_initialized) return -1;
+    bool ipv6_only = !system->network.full_reconcile_pending && system->rules_verified &&
+        system->loaded_config.config.enable_ipv6 &&
+        !asteriskd_mode_core_managed(system->loaded_config.config.mode);
+    system->network.full_reconcile_pending = false;
+    // Repair a removed source before refreshing the local exemptions.
+    if (ipv6_only) asteriskd_supervisor_ipv6_fallback_sync(system);
     system->rules_verified = false;
     system->rules_reconciling = true;
     const char *failed_stage = NULL;
@@ -1129,14 +1146,17 @@ static int system_effect_reconcile(void *opaque, bool *active,
     // listing of a family whose bypass rules actually changed is read again.
     // Rule repairs move the snapshot out of BEFORE_APPLY, so an unchanged
     // snapshot is current.
-    if (asteriskd_supervisor_capture_local_address_snapshot(system) != 0) {
+    if (ipv6_only) {
+        if (asteriskd_supervisor_refresh_local_ipv6(system)) failed_stage = "local-ipv6";
+        else ++system->rules_runtime.generation;
+    } else if (asteriskd_supervisor_capture_local_address_snapshot(system) != 0) {
         failed_stage = "local-address-snapshot";
     } else if (asteriskd_supervisor_rule_snapshot_capture(
             system, &system->rules_runtime.plan,
             SYSTEM_RULE_SNAPSHOT_BEFORE_APPLY) != 0) {
         failed_stage = "rules-snapshot-before-reconcile";
     } else if (asteriskd_supervisor_reconcile_iptables_local_bypass(
-            system, local_bypass_changed) != 0) {
+            system, local_bypass_changed, false) != 0) {
         failed_stage = "iptables-local-bypass";
     } else if (asteriskd_supervisor_rule_snapshot_refresh_mangle(
             system, &system->rules_runtime.plan, local_bypass_changed) != 0) {
@@ -1149,12 +1169,12 @@ static int system_effect_reconcile(void *opaque, bool *active,
             system, &system->rules_runtime.plan,
             SYSTEM_RULE_SNAPSHOT_AFTER_APPLY) != 0) {
         failed_stage = "rules-snapshot-after-reconcile";
-    } else if (asteriskd_supervisor_reconcile_b2s_local_maps(system) != 0) {
+    } else if (asteriskd_supervisor_reconcile_b2s_local_maps(system, false) != 0) {
         failed_stage = "bpf2-local-map";
     } else if (asteriskd_supervisor_reconcile_hotspot_tc(system) != 0) {
         failed_stage = "hotspot-tc";
-    } else if (asteriskd_rules_verify(
-            &system->rules_runtime, &system->rules_backend) != 0) {
+    } else if (system->rule_snapshot.phase == SYSTEM_RULE_SNAPSHOT_AFTER_APPLY &&
+        asteriskd_rules_verify(&system->rules_runtime, &system->rules_backend) != 0) {
         failed_stage = "rules-verify";
     }
     asteriskd_supervisor_rule_snapshot_destroy(&system->rule_snapshot);
@@ -1169,16 +1189,8 @@ static int system_effect_reconcile(void *opaque, bool *active,
         }
         return -1;
     }
-    system->rules_verified = true;
-    if (asteriskd_mode_core_managed(system->loaded_config.config.mode)) {
-        *active = false;
-        *generation = 0U;
-        *categories = 0U;
-    } else {
-        *active = true;
-        *generation = system->rules_runtime.generation;
-        *categories = asteriskd_supervisor_rule_categories(&system->loaded_config.config);
-    }
+    asteriskd_supervisor_rules_verified(system, active, generation, categories);
+    if (!ipv6_only) asteriskd_supervisor_ipv6_fallback_sync(system);
     return 0;
 }
 
@@ -1203,6 +1215,9 @@ static int system_effect_verify(void *opaque) {
         system->dns_startup_deadline = 0;
         system->dns.busy = false;
     }
+    // The first running reactor turn handles optional routing, outside DNS startup.
+    system->ipv6_initial_sync = !result && (system->network.ipv6_fallback ||
+        system->ipv6_scan_pending || system->ipv6_cleanup_required);
     return result;
 }
 
@@ -1350,6 +1365,8 @@ static int system_effect_stop_core(void *opaque) {
 static int system_effect_quiesce(void *opaque) {
     struct asteriskd_system_supervisor *system = opaque;
     system->cleanup_in_progress = true;
+    system->ipv6_initial_sync = false;
+    if (system->ipv6_cleanup_required) asteriskd_supervisor_ipv6_fallback_clear(system);
     system->dns_regenerating=false;
     system->dns_hot_stage = SYSTEM_DNS_HOT_IDLE; system->dns_hot_result = -1;
     if (asteriskd_supervisor_dns_withdraw(system) != 0) return -1;
@@ -1458,10 +1475,11 @@ static int system_effect_noop(void *opaque) {
 
 static int system_effect_close_network(void *opaque) {
     struct asteriskd_system_supervisor *system = opaque;
-    if (!system->network_opened) return 0;
-    int result = asteriskd_network_close(&system->network);
-    if (result == 0) system->network_opened = false;
-    return result;
+    if (system->ipv6_cleanup_required || system->ipv6_scan_pending)
+        asteriskd_supervisor_ipv6_fallback_clear(system);
+    int result = system->network_opened ? asteriskd_network_close(&system->network) : 0;
+    system->network_opened = false;
+    return system->ipv6_cleanup_required ? -1 : result;
 }
 
 static int system_effect_restore_best_effort(void *opaque) {
@@ -1869,6 +1887,7 @@ static int system_runtime_run(const char *config_path, bool initial_start, bool 
         (void)sigprocmask(SIG_SETMASK, &previous, NULL);
         return 1;
     }
+    asteriskd_supervisor_ipv6_fallback_clear(&system);
     asteriskd_control_server_enable_accepting(system.control, true);
     struct asteriskd_runtime_effect_backend effects = system_runtime_effects(&system);
     int status = 0;
@@ -1926,6 +1945,9 @@ static int system_runtime_run(const char *config_path, bool initial_start, bool 
         }
     }
     system_runtime_finish_control_stop(&system);
+    // No global network mutations after another supervisor can take ownership.
+    system.cleanup_in_progress = true;
+    (void)system_effect_close_network(&system);
     asteriskd_control_server_close_listener(system.control);
     if (!asteriskd_control_server_drained(system.control)) {
         int64_t now = 0;

@@ -8,6 +8,7 @@
 #endif
 
 #include "asteriskd.h"
+#include "core/policy.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -1062,6 +1063,16 @@ static int validate_cross_fields(struct asteriskd_config *config) {
         (config->mode == ASTERISKD_MODE_BPF2SOCKS && config->helper.type != ASTERISKD_HELPER_BPF2SOCKS) ||
         ((config->mode == ASTERISKD_MODE_TPROXY || config->mode == ASTERISKD_MODE_TUN || config->mode == ASTERISKD_MODE_EBPF) && config->helper.type != ASTERISKD_HELPER_NONE)) return -1;
     if (config->matcher.enabled && !(config->mode == ASTERISKD_MODE_TPROXY || config->mode == ASTERISKD_MODE_TUN2SOCKS)) return -1;
+    // Both BPF consumers limit the expanded UID map, not just the JSON input.
+    if ((config->matcher.enabled || config->mode == ASTERISKD_MODE_BPF2SOCKS) &&
+        config->app_policy_mode == ASTERISKD_APP_POLICY_WHITELIST &&
+        config->uid_count > ASTERISKD_MAX_UIDS - 2U) {
+        struct asteriskd_uid_cursor cursor = {0};
+        size_t count = 0U;
+        uint32_t uid;
+        while (asteriskd_uid_next(config, &cursor, &uid))
+            if (++count > ASTERISKD_MAX_UIDS) return -1;
+    }
     if (config->has_stats_api) {
         bool bypassed = false;
         for (size_t index = 0U; index < config->bypass_uid_count; ++index) {

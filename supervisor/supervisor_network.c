@@ -117,9 +117,8 @@ static int system_getifaddrs(struct ifaddrs **addresses, char *error, size_t err
 
 static int system_collect_local_address_set(
     struct asteriskd_system_supervisor *system, int family,
-    struct asteriskd_address_set *set, char *error, size_t error_size) {
-    struct ifaddrs *addresses = NULL;
-    if (system_getifaddrs(&addresses, error, error_size) != 0) return -1;
+    const struct ifaddrs *addresses, struct asteriskd_address_set *set,
+    char *error, size_t error_size) {
     int native_family = family == ASTERISKD_ADDRESS_IPV4 ? AF_INET : AF_INET6;
     // Only the filtered, unique addresses are subject to ASTERISKD_MAX_ADDRESSES.
     size_t count = 0U;
@@ -153,22 +152,47 @@ static int system_collect_local_address_set(
         }
     }
     result = asteriskd_local_address_set_build(&system->loaded_config.config,
-        family, candidates, count, set, error, error_size) == 0 ? 0 : -1;
+        family, candidates, count, set, error, error_size);
 done:
     free(candidates);
-    freeifaddrs(addresses);
     return result;
+}
+
+// Both families come from the same interface enumeration, including BPF2SOCKS.
+static int system_local_addresses(struct asteriskd_system_supervisor *system,
+    struct asteriskd_address_set *ipv4, struct asteriskd_address_set *ipv6) {
+    struct ifaddrs *addresses = NULL;
+    char error[128U] = {0};
+    int result = system_getifaddrs(&addresses, error, sizeof(error));
+    if (!result && ipv4) result = system_collect_local_address_set(system, ASTERISKD_ADDRESS_IPV4,
+        addresses, ipv4, error, sizeof(error));
+    if (!result && ipv6) {
+        result = system_collect_local_address_set(system, ASTERISKD_ADDRESS_IPV6,
+            addresses, ipv6, error, sizeof(error));
+        // The capacity check before installation cannot predict later additions.
+        // Give real addresses precedence and retry the snapshot exactly once.
+        if (result == ASTERISKD_CONFIG_ADDRESS_LIMIT &&
+            (system->ipv6_cleanup_required || system->ipv6_scan_pending)) {
+            freeifaddrs(addresses);
+            addresses = NULL;
+            asteriskd_supervisor_ipv6_fallback_clear(system);
+            result = system_getifaddrs(&addresses, error, sizeof(error));
+            if (!result) result = system_collect_local_address_set(system, ASTERISKD_ADDRESS_IPV6,
+                addresses, ipv6, error, sizeof(error));
+        }
+    }
+    if (addresses) freeifaddrs(addresses);
+    if (!result) return 0;
+    char message[224U];
+    asteriskd_error_format(message, sizeof(message), "local address collection failed: detail=%s", error);
+    asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_NETWORK, message);
+    return -1;
 }
 
 int asteriskd_supervisor_collect_local_address_set(
     struct asteriskd_system_supervisor *system, int family, struct asteriskd_address_set *set) {
-    char error[128U];
-    if (system_collect_local_address_set(system, family, set, error, sizeof(error)) == 0) return 0;
-    char message[224U];
-    asteriskd_error_format(message, sizeof(message), "local address collection failed: family=%s detail=%s",
-        family == ASTERISKD_ADDRESS_IPV4 ? "ipv4" : "ipv6", error);
-    asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_NETWORK, message);
-    return -1;
+    return system_local_addresses(system, family == ASTERISKD_ADDRESS_IPV4 ? set : NULL,
+        family == ASTERISKD_ADDRESS_IPV6 ? set : NULL);
 }
 
 static bool system_uses_iptables_local_bypass(
@@ -183,15 +207,11 @@ int asteriskd_supervisor_capture_local_address_snapshot(
     system->local_address_snapshot_active = false;
     memset(&system->local_ipv4_snapshot, 0, sizeof(system->local_ipv4_snapshot));
     memset(&system->local_ipv6_snapshot, 0, sizeof(system->local_ipv6_snapshot));
-    if (!system_uses_iptables_local_bypass(system)) return 0;
-    if (asteriskd_supervisor_collect_local_address_set(system, ASTERISKD_ADDRESS_IPV4,
-            &system->local_ipv4_snapshot) != 0) return -1;
-    if (system->loaded_config.config.enable_ipv6) {
-        if (asteriskd_supervisor_collect_local_address_set(system, ASTERISKD_ADDRESS_IPV6,
-                &system->local_ipv6_snapshot) != 0) return -1;
-    } else {
-        system->local_ipv6_snapshot.family = ASTERISKD_ADDRESS_IPV6;
-    }
+    const struct asteriskd_config *config = &system->loaded_config.config;
+    if (asteriskd_mode_core_managed(config->mode)) return 0;
+    system->local_ipv6_snapshot.family = ASTERISKD_ADDRESS_IPV6;
+    if (system_local_addresses(system, &system->local_ipv4_snapshot,
+            config->enable_ipv6 ? &system->local_ipv6_snapshot : NULL)) return -1;
     system->local_address_snapshot_active = true;
     return 0;
 }
@@ -321,15 +341,15 @@ static int system_reconcile_iptables_local_family(
 
 /* changed[family] reports whether that family's mangle bypass rules were rewritten. */
 int asteriskd_supervisor_reconcile_iptables_local_bypass(
-    struct asteriskd_system_supervisor *system, bool *changed) {
+    struct asteriskd_system_supervisor *system, bool *changed, bool ipv6_only) {
     changed[ASTERISKD_IP_FAMILY_IPV4] = false;
     changed[ASTERISKD_IP_FAMILY_IPV6] = false;
     if (!system_uses_iptables_local_bypass(system)) return 0;
     if (!system->local_address_snapshot_active) return -1;
     // Every bypass change of both families is committed by one restore per family.
     if (asteriskd_supervisor_rule_batch_begin(&system->rule_commands) != 0) return -1;
-    int result = system_reconcile_iptables_local_family(
-            system, ASTERISKD_IP_FAMILY_IPV4, &changed[ASTERISKD_IP_FAMILY_IPV4]) == 0 &&
+    int result = (ipv6_only || system_reconcile_iptables_local_family(
+            system, ASTERISKD_IP_FAMILY_IPV4, &changed[ASTERISKD_IP_FAMILY_IPV4]) == 0) &&
         (!system->loaded_config.config.enable_ipv6 || system_reconcile_iptables_local_family(
             system, ASTERISKD_IP_FAMILY_IPV6, &changed[ASTERISKD_IP_FAMILY_IPV6]) == 0) &&
         asteriskd_supervisor_rule_batch_flush(system) == 0 ? 0 : -1;
@@ -338,45 +358,59 @@ int asteriskd_supervisor_reconcile_iptables_local_bypass(
 }
 
 int asteriskd_supervisor_reconcile_b2s_local_maps(
-    struct asteriskd_system_supervisor *system) {
+    struct asteriskd_system_supervisor *system, bool ipv6_only) {
     if (system->loaded_config.config.mode != ASTERISKD_MODE_BPF2SOCKS) return 0;
     const struct asteriskd_bpf_map_backend *backend = asteriskd_system_bpf_map_backend();
-    if (!system->b2s_verified || backend == NULL) return -1;
-    struct asteriskd_address_set addresses;
-    char error[128U] = {0};
-    const char *family = "ipv4";
-    const char *path = asteriskd_supervisor_pin_path(
-        system, ASTERISKD_PIN_BPF2SOCKS_LOCAL_ADDRESS_V4);
-    uint64_t object_id = asteriskd_supervisor_verified_pin_id(
-        system, ASTERISKD_PIN_BPF2SOCKS_LOCAL_ADDRESS_V4);
-    if (path == NULL || object_id == 0U ||
-        system_collect_local_address_set(system, ASTERISKD_ADDRESS_IPV4,
-            &addresses, error, sizeof(error)) != 0 ||
-        asteriskd_bpf_local_map_reconcile(backend, path, object_id,
-            &addresses, error, sizeof(error)) != 0) goto failed;
-    if (!system->loaded_config.config.enable_ipv6) return 0;
-    family = "ipv6";
-    path = asteriskd_supervisor_pin_path(system, ASTERISKD_PIN_BPF2SOCKS_LOCAL_ADDRESS_V6);
-    object_id = asteriskd_supervisor_verified_pin_id(
-        system, ASTERISKD_PIN_BPF2SOCKS_LOCAL_ADDRESS_V6);
-    if (path != NULL && object_id != 0U &&
-        system_collect_local_address_set(system, ASTERISKD_ADDRESS_IPV6,
-            &addresses, error, sizeof(error)) == 0 &&
-        asteriskd_bpf_local_map_reconcile(backend, path, object_id,
-            &addresses, error, sizeof(error)) == 0) return 0;
-
-failed:
-    {
+    if (!system->b2s_verified || !backend || !system->local_address_snapshot_active) return -1;
+    const struct asteriskd_address_set *sets[] = {
+        &system->local_ipv4_snapshot, &system->local_ipv6_snapshot,
+    };
+    const enum asteriskd_pin_id pins[] = {
+        ASTERISKD_PIN_BPF2SOCKS_LOCAL_ADDRESS_V4, ASTERISKD_PIN_BPF2SOCKS_LOCAL_ADDRESS_V6,
+    };
+    size_t count = system->loaded_config.config.enable_ipv6 ? 2U : 1U;
+    for (size_t i = ipv6_only ? 1U : 0U; i < count; ++i) {
+        const char *path = asteriskd_supervisor_pin_path(system, pins[i]);
+        uint64_t object_id = asteriskd_supervisor_verified_pin_id(system, pins[i]);
+        char error[128U] = {0};
+        if (path && object_id && !asteriskd_bpf_local_map_reconcile(backend, path, object_id,
+                sets[i], error, sizeof(error))) continue;
         char message[224U];
-        int written = snprintf(message, sizeof(message),
+        asteriskd_error_format(message, sizeof(message),
             "bpf2socks local address map reconcile failed: family=%s pin=%d detail=%s",
-            family, path != NULL && object_id != 0U ? 1 : 0,
-            error[0] == '\0' ? "unavailable" : error);
-        if (asteriskd_supervisor_message_fit(message, sizeof(message), written)) {
-            asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_HELPER, message);
-        }
+            i ? "ipv6" : "ipv4", path && object_id, error[0] ? error : "unavailable");
+        asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_HELPER, message);
+        return -1;
     }
-    return -1;
+    return 0;
+}
+
+// A synthetic /128 change affects only IPv6 local destinations. Keep the
+// same transactional update and read-back checks as a full reconciliation.
+int asteriskd_supervisor_refresh_local_ipv6(struct asteriskd_system_supervisor *system) {
+    if (system_local_addresses(system, NULL, &system->local_ipv6_snapshot)) return -1;
+    system->local_address_snapshot_active = true;
+    if (system->loaded_config.config.mode == ASTERISKD_MODE_BPF2SOCKS)
+        return asteriskd_supervisor_reconcile_b2s_local_maps(system, true);
+
+    struct system_rule_view *view =
+        &system->rule_snapshot.xtables[ASTERISKD_IP_FAMILY_IPV6][ASTERISKD_IP_TABLE_MANGLE];
+    if (asteriskd_supervisor_rule_view_capture_table(system, ASTERISKD_IP_FAMILY_IPV6,
+            ASTERISKD_IP_TABLE_MANGLE, view)) return -1;
+    system->rule_snapshot.phase = SYSTEM_RULE_SNAPSHOT_BEFORE_APPLY;
+    bool changed[ASTERISKD_IP_FAMILY_COUNT];
+    const struct asteriskd_rule_transaction_plan *plan = &system->rules_runtime.plan;
+    if (asteriskd_supervisor_reconcile_iptables_local_bypass(system, changed, true) ||
+        asteriskd_supervisor_rule_snapshot_refresh_mangle(system, plan, changed)) return -1;
+    for (size_t i = 0; i < plan->private_group_count; ++i) {
+        const struct asteriskd_private_chain_group *group = &plan->private_groups[i];
+        if (group->family != ASTERISKD_IP_FAMILY_IPV6 ||
+            group->table != ASTERISKD_IP_TABLE_MANGLE) continue;
+        enum asteriskd_rules_slot_state state;
+        if (asteriskd_supervisor_probe_private_group(system, group, &state) ||
+            state != ASTERISKD_RULES_SLOT_OWNED) return -1;
+    }
+    return 0;
 }
 
 static bool system_hotspot_interface_selected(

@@ -698,22 +698,9 @@ static int system_verify_operation(void *opaque,
     if (record->kind == ASTERISKD_RESOURCE_OPERATION_IPTABLES_CHAIN) {
         const struct asteriskd_private_chain_group *group =
             asteriskd_supervisor_find_private_group(system, &record->resource.iptables_chain);
-        bool all_present = false;
-        bool any_present = false;
-        if (group == NULL) {
-            if (error != NULL && error_size != 0U) {
-                (void)snprintf(error, error_size, "%s", "iptables private group is unknown");
-            }
-            return -1;
-        }
-        if (asteriskd_supervisor_probe_private_group(system, group, &all_present, &any_present) != 0 ||
-            !all_present) {
-            if (error != NULL && error_size != 0U) {
-                (void)snprintf(error, error_size, "%s", "iptables private group probe failed");
-            }
-            return -1;
-        }
-        if (asteriskd_supervisor_verify_private_group_contents(system, group) != 0) {
+        enum asteriskd_rules_slot_state state;
+        if (!group || asteriskd_supervisor_probe_private_group(system, group, &state) ||
+            state != ASTERISKD_RULES_SLOT_OWNED) {
             if (error != NULL && error_size != 0U) {
                 (void)snprintf(error, error_size, "%s", "iptables private group verification failed");
             }
@@ -869,19 +856,7 @@ static int system_rules_apply_hook(
 static int system_rules_probe_private(void *opaque,
     const struct asteriskd_private_chain_group *group,
     enum asteriskd_rules_slot_state *state) {
-    struct asteriskd_system_supervisor *system = opaque;
-    bool all_present = false;
-    bool any_present = false;
-    if (state == NULL || asteriskd_supervisor_probe_private_group(
-            system, group, &all_present, &any_present) != 0) return -1;
-    if (!any_present) *state = ASTERISKD_RULES_SLOT_ABSENT;
-    else if (all_present) {
-        *state = asteriskd_supervisor_verify_private_group_contents(system, group) == 0
-            ? ASTERISKD_RULES_SLOT_OWNED : ASTERISKD_RULES_SLOT_FOREIGN;
-    } else {
-        *state = ASTERISKD_RULES_SLOT_FOREIGN;
-    }
-    return 0;
+    return asteriskd_supervisor_probe_private_group(opaque, group, state);
 }
 
 static int system_rules_probe_route(void *opaque,
@@ -1023,6 +998,15 @@ int asteriskd_supervisor_sync_ipv6_guard(struct asteriskd_system_supervisor *sys
     return 0;
 }
 
+void asteriskd_supervisor_rules_verified(struct asteriskd_system_supervisor *system,
+    bool *active, uint64_t *generation, uint32_t *categories) {
+    const struct asteriskd_config *config = &system->loaded_config.config;
+    system->rules_verified = true;
+    *active = !asteriskd_mode_core_managed(config->mode);
+    *generation = *active ? system->rules_runtime.generation : 0U;
+    *categories = *active ? asteriskd_supervisor_rule_categories(config) : 0U;
+}
+
 int asteriskd_supervisor_effect_rules(
     void *opaque, bool *active, uint64_t *generation, uint32_t *categories) {
     struct asteriskd_system_supervisor *system = opaque;
@@ -1043,18 +1027,17 @@ int asteriskd_supervisor_effect_rules(
             asteriskd_network_apply_immediate(&system->network, error, sizeof(error)) != 0)
             return -1;
     }
+    // The install backend verifies every record against its post-commit snapshot.
     const char *failed_stage = NULL;
     if (asteriskd_supervisor_capture_local_address_snapshot(system) != 0) {
         failed_stage = "local-address-snapshot";
-    } else if (asteriskd_rules_install(&system->rules_runtime, &system->loaded_config.config, false,
+    } else if (asteriskd_rules_install(&system->rules_runtime, &system->loaded_config.config,
                    &system->rules_backend) != 0) {
         failed_stage = "install";
-    } else if (asteriskd_supervisor_reconcile_b2s_local_maps(system) != 0) {
+    } else if (asteriskd_supervisor_reconcile_b2s_local_maps(system, false) != 0) {
         failed_stage = "bpf2-local-map-reconcile";
     } else if (asteriskd_supervisor_reconcile_hotspot_tc(system) != 0) {
         failed_stage = "hotspot-tc-reconcile";
-    } else if (asteriskd_rules_verify(&system->rules_runtime, &system->rules_backend) != 0) {
-        failed_stage = "verify";
     }
     asteriskd_supervisor_rule_snapshot_destroy(&system->rule_snapshot);
     if (failed_stage != NULL) {
@@ -1066,16 +1049,7 @@ int asteriskd_supervisor_effect_rules(
         }
         return -1;
     }
-    system->rules_verified = true;
-    if (asteriskd_mode_core_managed(system->loaded_config.config.mode)) {
-        *active = false;
-        *generation = 0U;
-        *categories = 0U;
-    } else {
-        *active = true;
-        *generation = system->rules_runtime.generation;
-        *categories = asteriskd_supervisor_rule_categories(&system->loaded_config.config);
-    }
+    asteriskd_supervisor_rules_verified(system, active, generation, categories);
     return 0;
 }
 

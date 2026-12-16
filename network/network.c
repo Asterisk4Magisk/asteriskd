@@ -1,7 +1,8 @@
 // Copyright 2026, Asterisk4Magisk contributors
 // SPDX-License-Identifier: GPL-3.0
 
-#include "asteriskd.h"
+#include "network/netd.h"
+#include "network/netlink.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -14,20 +15,21 @@
 #define inet_ntop InetNtopA
 #else
 #include <arpa/inet.h>
+#endif
 
 static int network_reopen(
     struct asteriskd_network_runtime *runtime, uint64_t now_milliseconds,
     char *error, size_t error_size);
-#endif
 
-#define ASTERISKD_NLMSG_ERROR 2U
-#define ASTERISKD_NLMSG_DONE 3U
-#define ASTERISKD_NLMSG_OVERRUN 4U
-#define ASTERISKD_NLM_F_DUMP_INTR 0x10U
 #define ASTERISKD_RTM_NEWLINK 16U
 #define ASTERISKD_RTM_DELLINK 17U
 #define ASTERISKD_RTM_NEWADDR 20U
 #define ASTERISKD_RTM_DELADDR 21U
+#define ASTERISKD_RTM_NEWROUTE 24U
+#define ASTERISKD_RTM_DELROUTE 25U
+#define ASTERISKD_ROUTE_HEADER_SIZE 12U
+#define ASTERISKD_RTA_TABLE 15U
+#define ASTERISKD_RTN_UNICAST 1U
 #define ASTERISKD_RTM_NEWRULE 32U
 #define ASTERISKD_RTM_DELRULE 33U
 #define ASTERISKD_IFLA_IFNAME 3U
@@ -42,17 +44,14 @@ static int network_reopen(
 #define ASTERISKD_FRA_IIFNAME 3U
 #define ASTERISKD_FRA_PRIORITY 6U
 #define ASTERISKD_FRA_FWMARK 10U
+#define ASTERISKD_FRA_SUPPRESS_IFGROUP 13U
+#define ASTERISKD_FRA_SUPPRESS_PREFIXLEN 14U
 #define ASTERISKD_FRA_TABLE 15U
 #define ASTERISKD_FRA_FWMASK 16U
 #define ASTERISKD_FRA_OIFNAME 17U
+#define ASTERISKD_FRA_PAD 18U
 #define ASTERISKD_FRA_UID_RANGE 20U
-/* netd RouteController table numbering and Fwmark layout. */
-#define ASTERISKD_NETD_TABLE_OFFSET 1000U
-#define ASTERISKD_NETD_LOCAL_TABLE_OFFSET 1000000000U
-#define ASTERISKD_NETD_FWMARK_NET_ID UINT32_C(0x0000ffff)
-#define ASTERISKD_NETD_FWMARK_EXPLICIT UINT32_C(0x00010000)
-#define ASTERISKD_NETD_FWMARK_NETWORK_MASK UINT32_C(0x0001ffff)
-#define ASTERISKD_NETD_FWMARK_PERMISSION UINT32_C(0x000c0000)
+#define ASTERISKD_FRA_PROTOCOL 21U
 
 struct network_nlmsg_header {
     uint32_t length;
@@ -93,6 +92,23 @@ static uint32_t required_groups(const struct asteriskd_config *config) {
     return groups;
 }
 
+static int network_socket_open(struct asteriskd_network_runtime *runtime, int *fd) {
+    const struct asteriskd_network_backend *backend = runtime->backend;
+    const unsigned flags = ASTERISKD_NETWORK_SOCKET_RAW | ASTERISKD_NETWORK_SOCKET_NONBLOCK |
+        ASTERISKD_NETWORK_SOCKET_CLOEXEC;
+    if (runtime->ipv6_fallback) {
+        uint32_t optional = runtime->groups | ASTERISKD_NETWORK_GROUP_IPV6_ROUTE |
+            ASTERISKD_NETWORK_GROUP_IPV6_RULE;
+        if (backend->open(backend->context, optional, ASTERISKD_NETWORK_RECEIVE_BUFFER_SIZE,
+                flags, fd) == 0 && *fd >= 0) {
+            return 0;
+        }
+        runtime->ipv6_fallback = false;
+    }
+    return backend->open(backend->context, runtime->groups, ASTERISKD_NETWORK_RECEIVE_BUFFER_SIZE,
+        flags, fd);
+}
+
 int asteriskd_network_open(
     const struct asteriskd_config *config,
     const struct asteriskd_network_backend *backend,
@@ -109,6 +125,8 @@ int asteriskd_network_open(
     runtime->config = config;
     runtime->backend = backend;
     runtime->groups = required_groups(config);
+    runtime->ipv6_fallback = config->enable_ipv6 && !config->disable_system_ipv6 &&
+        !asteriskd_mode_core_managed(config->mode);
     runtime->pending_batch_storage = calloc(1U, sizeof(*runtime->pending_batch_storage));
     if (runtime->pending_batch_storage == NULL) {
         memset(runtime, 0, sizeof(*runtime));
@@ -120,11 +138,7 @@ int asteriskd_network_open(
         return 0;
     }
     int fd = -1;
-    if (backend->open(backend->context, runtime->groups,
-            ASTERISKD_NETWORK_RECEIVE_BUFFER_SIZE,
-            ASTERISKD_NETWORK_SOCKET_RAW | ASTERISKD_NETWORK_SOCKET_NONBLOCK |
-                ASTERISKD_NETWORK_SOCKET_CLOEXEC,
-            &fd) != 0 || fd < 0) {
+    if (network_socket_open(runtime, &fd) != 0 || fd < 0) {
         free(runtime->pending_batch_storage);
         memset(runtime, 0, sizeof(*runtime));
         asteriskd_error_copy(error, error_size, "network socket open failed");
@@ -197,6 +211,7 @@ static int network_note(
         }
     }
     if (changed) {
+        if (event && !event->fallback_address) runtime->ipv6_failures = 0U;
         runtime->deadline_present = true;
         runtime->deadline_milliseconds = now_milliseconds + ASTERISKD_SYNC_DEBOUNCE_MILLIS;
     }
@@ -213,19 +228,6 @@ static bool hotspot_interface(const struct asteriskd_config *config, const char 
                 name, config->hotspot_interfaces[index])) return true;
     }
     return false;
-}
-
-static bool tracked_interface(const struct asteriskd_config *config, const char *name) {
-    if (asteriskd_mode_core_managed(config->mode) || strcmp(name, "all") == 0 ||
-        strcmp(name, "default") == 0 || strcmp(name, "lo") == 0) return false;
-    for (size_t index = 0U; index < config->ignored_interface_count; ++index) {
-        if (asteriskd_interface_matches_selector(
-                name, config->ignored_interfaces[index])) return false;
-    }
-    for (size_t index = 0U; index < config->virtual_interface_count; ++index) {
-        if (strcmp(name, config->virtual_interfaces[index]) == 0) return false;
-    }
-    return true;
 }
 
 static struct asteriskd_network_effect_request *pending_ipv6_request(
@@ -410,7 +412,7 @@ static int record_address_message(
         int security = enforce_ipv6_security(runtime, interface_name, interface_index);
         if (security != 0) return ASTERISKD_CONFIG_IO;
     }
-    bool relevant = tracked_interface(runtime->config, interface_name) ||
+    bool relevant = asteriskd_interface_tracked(runtime->config, interface_name) ||
         hotspot_interface(runtime->config, interface_name);
     if (!relevant) return 0;
     if (!known_address_update(runtime, interface_index, family, address, address_length,
@@ -418,6 +420,11 @@ static int record_address_message(
     struct asteriskd_network_event event;
     memset(&event, 0, sizeof(event));
     event.is_address = true;
+    if (family == ASTERISKD_ADDRESS_IPV6 && info[1] == 128U) {
+        unsigned char source[16];
+        asteriskd_ipv6_source(interface_index, source);
+        event.fallback_address = !memcmp(source, address, sizeof(source));
+    }
     event.action = message_type == ASTERISKD_RTM_DELADDR ?
         ASTERISKD_EVENT_REMOVED : ASTERISKD_EVENT_ADDED;
     event.family = family;
@@ -477,32 +484,6 @@ static int record_link_message(
  * rules for the same table. Networks that apps may use have permission NONE;
  * IMS, emergency and background networks require NETWORK or SYSTEM.
  */
-enum netd_rule_kind {
-    NETD_RULE_IGNORED,
-    NETD_RULE_OUTPUT,
-    NETD_RULE_UNRESTRICTED,
-    NETD_RULE_RESTRICTED,
-};
-
-struct netd_rule {
-    enum netd_rule_kind kind;
-    uint32_t table;
-    /* Priority identifies a rule but never determines whether its network is data. */
-    uint32_t priority;
-    uint32_t fwmark;
-    uint32_t fwmask;
-    uint32_t uid_start;
-    uint32_t uid_end;
-    uint32_t attributes_present;
-    uint8_t destination_prefix;
-    uint8_t source_prefix;
-    uint8_t tos;
-    unsigned char destination[16U];
-    unsigned char source[16U];
-    char interface_name[ASTERISKD_MAX_INTERFACE_NAME];
-    char input_interface_name[ASTERISKD_MAX_INTERFACE_NAME];
-};
-
 struct asteriskd_netd_rule {
     struct netd_rule rule;
     struct asteriskd_netd_rule *next;
@@ -541,7 +522,7 @@ static int netd_rules_update(
     return 0;
 }
 
-static int parse_netd_rule(
+int asteriskd_netd_parse_rule(
     const unsigned char *message, size_t message_length, struct netd_rule *rule) {
     memset(rule, 0, sizeof(*rule));
     if (message_length < sizeof(struct network_nlmsg_header) + ASTERISKD_FIB_RULE_HEADER_SIZE) {
@@ -558,7 +539,7 @@ static int parse_netd_rule(
     const unsigned char *fwmask = NULL;
     const unsigned char *oif = NULL;
     size_t oif_length = 0U;
-    bool uid_range = false;
+    rule->other_selectors = info[8] || info[9] || info[10] || info[11];
     const unsigned char *attributes = info + ASTERISKD_FIB_RULE_HEADER_SIZE;
     size_t attributes_length =
         message_length - sizeof(struct network_nlmsg_header) - ASTERISKD_FIB_RULE_HEADER_SIZE;
@@ -616,12 +597,24 @@ static int parse_netd_rule(
                 break;
             case ASTERISKD_FRA_UID_RANGE:
                 if (payload_length != 8U) return -1;
-                uid_range = true;
+                rule->uid_range = true;
                 memcpy(&rule->uid_start, payload, sizeof(rule->uid_start));
                 memcpy(&rule->uid_end, payload + 4U, sizeof(rule->uid_end));
                 rule->attributes_present |= UINT32_C(1) << ASTERISKD_FRA_UID_RANGE;
                 break;
+            case ASTERISKD_FRA_SUPPRESS_IFGROUP:
+            case ASTERISKD_FRA_SUPPRESS_PREFIXLEN: {
+                uint32_t value;
+                if (payload_length != sizeof(value)) return -1;
+                memcpy(&value, payload, sizeof(value));
+                if (value != UINT32_MAX) rule->other_selectors = true;
+                break;
+            }
+            case ASTERISKD_FRA_PAD:
+            case ASTERISKD_FRA_PROTOCOL:
+                break;
             default:
+                rule->other_selectors = true;
                 break;
         }
         offset += align4(length);
@@ -641,7 +634,7 @@ static int parse_netd_rule(
         rule->kind = NETD_RULE_OUTPUT;
         return 0;
     }
-    if (fwmark == NULL || fwmask == NULL || uid_range) return 0;
+    if (fwmark == NULL || fwmask == NULL || rule->uid_range) return 0;
     uint32_t mark;
     uint32_t mask;
     memcpy(&mark, fwmark, sizeof(mark));
@@ -744,6 +737,52 @@ static bool netd_network_is_data(
         strcmp(observed, network->interface_name) == 0;
 }
 
+static bool netd_default_rule(const struct netd_rule *rule) {
+    return rule->table != 0U && rule->fwmark == 0U &&
+        rule->fwmask == ASTERISKD_NETD_FWMARK_NET_ID && !rule->uid_range &&
+        !rule->interface_name[0] &&
+        (!rule->input_interface_name[0] || strcmp(rule->input_interface_name, "lo") == 0);
+}
+
+static bool netd_uplink_rule(const struct netd_rule *rule) {
+    return rule->priority < ASTERISKD_IPV6_FALLBACK_PRIORITY && !rule->other_selectors &&
+        !rule->source_prefix && !rule->destination_prefix && !rule->tos &&
+        (netd_default_rule(rule) || rule->kind == NETD_RULE_OUTPUT ||
+            rule->kind == NETD_RULE_UNRESTRICTED);
+}
+
+/* The guard and fallback are mutually exclusive. Reuse the same netd table
+ * inventory for the latter, rebuilding it only on a debounced snapshot. */
+int asteriskd_netd_track_uplink(
+    struct asteriskd_network_runtime *runtime, const struct netd_rule *rule) {
+    if (!netd_uplink_rule(rule)) return 0;
+    if (netd_default_rule(rule)) {
+        if (!runtime->default_table) runtime->default_table = rule->table;
+        else if (runtime->default_table != rule->table) runtime->default_table = UINT32_MAX;
+        return 0;
+    }
+    struct asteriskd_netd_network *network = netd_network_update(
+        &runtime->netd_networks, &runtime->netd_network_count, &runtime->netd_network_capacity,
+        &runtime->netd_network_overflow, rule, true);
+    if (network == NULL) return -1;
+    if (rule->kind == NETD_RULE_UNRESTRICTED) {
+        uint32_t id = rule->fwmark & ASTERISKD_NETD_FWMARK_NET_ID;
+        if (!network->net_id) network->net_id = id;
+        else if (network->net_id != id) network->net_id = UINT32_MAX;
+    }
+    return 0;
+}
+
+uint32_t asteriskd_netd_uplink(struct asteriskd_network_runtime *runtime, uint32_t *net_id) {
+    const struct asteriskd_netd_network *network = netd_network_find(
+        runtime->netd_networks, runtime->netd_network_count, runtime->default_table);
+    if (!network || network->net_id == UINT32_MAX || !netd_network_is_data(runtime, network) ||
+        !asteriskd_interface_tracked(runtime->config, network->interface_name) ||
+        hotspot_interface(runtime->config, network->interface_name)) return 0U;
+    *net_id = network->net_id;
+    return netd_network_index(network);
+}
+
 static int netd_network_apply(
     struct asteriskd_network_runtime *runtime, struct asteriskd_netd_network *network) {
     bool data = netd_network_is_data(runtime, network);
@@ -757,14 +796,64 @@ static int netd_network_apply(
         runtime, network->interface_name, netd_network_index(network), true);
 }
 
+/* Route-only changes need no iptables snapshot. An empty batch reuses the
+ * normal debounce timer without delaying pending address or link events. */
+void asteriskd_network_schedule_ipv6(struct asteriskd_network_runtime *runtime, uint64_t now) {
+    if (!runtime->deadline_present && now <= UINT64_MAX - ASTERISKD_SYNC_DEBOUNCE_MILLIS) {
+        runtime->deadline_present = true;
+        runtime->deadline_milliseconds = now + ASTERISKD_SYNC_DEBOUNCE_MILLIS;
+    }
+}
+
+static bool possible_default_table(const struct asteriskd_network_runtime *runtime,
+    uint32_t table) {
+    return !runtime->default_table || runtime->default_table == UINT32_MAX ||
+        runtime->default_table == table;
+}
+
+static bool fallback_route_event(struct asteriskd_network_runtime *runtime,
+    const unsigned char *route, size_t length) {
+    if ((runtime->deadline_present && !runtime->ipv6_failures) ||
+        length < ASTERISKD_ROUTE_HEADER_SIZE ||
+        route[0] != ASTERISKD_AF_INET6) return false;
+    const unsigned char *payload = NULL;
+    size_t size = 0U;
+    uint32_t table = route[4];
+    if (attribute_payload(route + ASTERISKD_ROUTE_HEADER_SIZE,
+            length - ASTERISKD_ROUTE_HEADER_SIZE, ASTERISKD_RTA_TABLE,
+            &payload, &size, false)) return true;
+    if (payload && size == sizeof(table)) memcpy(&table, payload, sizeof(table));
+    // Any entry in the private table can create or resolve a conflict.
+    if (table == ASTERISKD_IPV6_FALLBACK_TABLE)
+        return runtime->ipv6_failures < ASTERISKD_IPV6_FAILURE_LIMIT;
+    if (route[1] || route[7] != ASTERISKD_RTN_UNICAST ||
+        (table && !possible_default_table(runtime, table))) return false;
+    runtime->ipv6_failures = 0U;
+    return true;
+}
+
 static int record_rule_message(
     struct asteriskd_network_runtime *runtime,
     const unsigned char *message,
     size_t message_length,
-    uint16_t message_type) {
-    if (!runtime->config->disable_system_ipv6) return 0;
+    uint16_t message_type, uint64_t now) {
+    if (!runtime->config->disable_system_ipv6 &&
+        (!runtime->ipv6_fallback ||
+            (runtime->deadline_present && !runtime->ipv6_failures))) return 0;
     struct netd_rule rule;
-    if (parse_netd_rule(message, message_length, &rule) != 0) return -1;
+    if (asteriskd_netd_parse_rule(message, message_length, &rule) != 0) return -1;
+    if (runtime->ipv6_fallback) {
+        if (rule.table == ASTERISKD_IPV6_FALLBACK_TABLE ||
+            rule.priority == ASTERISKD_IPV6_FALLBACK_PRIORITY) {
+            if (runtime->ipv6_failures >= ASTERISKD_IPV6_FAILURE_LIMIT) return 0;
+        } else {
+            if (!netd_uplink_rule(&rule) ||
+                (!netd_default_rule(&rule) && !possible_default_table(runtime, rule.table))) return 0;
+            runtime->ipv6_failures = 0U;
+        }
+        asteriskd_network_schedule_ipv6(runtime, now);
+        return 0;
+    }
     if (rule.kind == NETD_RULE_IGNORED) return 0;
     bool changed = false;
     if (netd_rules_update(&runtime->netd_rules, &rule,
@@ -825,18 +914,19 @@ int asteriskd_network_sync_ipv6_guard(
                 break;
             }
             memcpy(&header, buffer + offset, sizeof(header));
-            if (header.length < sizeof(header) || align4(header.length) > length - offset ||
-                (header.flags & ASTERISKD_NLM_F_DUMP_INTR) != 0U) {
+            if (header.length < sizeof(header) || align4(header.length) > length - offset) {
                 malformed = true;
                 break;
             }
-            if (header.type == ASTERISKD_NLMSG_DONE) {
-                done = true;
-            } else if (header.type == ASTERISKD_NLMSG_ERROR) {
+            int status = asteriskd_netlink_dump_result(header.type, header.flags,
+                buffer + offset + sizeof(header), header.length - sizeof(header));
+            if (status < 0) {
                 malformed = true;
+            } else if (status > 0) {
+                done = true;
             } else if (header.type == ASTERISKD_RTM_NEWRULE) {
                 struct netd_rule rule;
-                if (parse_netd_rule(buffer + offset, header.length, &rule) != 0) {
+                if (asteriskd_netd_parse_rule(buffer + offset, header.length, &rule) != 0) {
                     malformed = true;
                 } else if (rule.kind != NETD_RULE_IGNORED) {
                     bool changed = false;
@@ -952,7 +1042,13 @@ static int parse_datagram(
             result = record_link_message(
                 runtime, bytes + offset, header.length, header.type, now_milliseconds);
         } else if (header.type == ASTERISKD_RTM_NEWRULE || header.type == ASTERISKD_RTM_DELRULE) {
-            result = record_rule_message(runtime, bytes + offset, header.length, header.type);
+            result = record_rule_message(
+                runtime, bytes + offset, header.length, header.type, now_milliseconds);
+        } else if (runtime->ipv6_fallback &&
+            (header.type == ASTERISKD_RTM_NEWROUTE || header.type == ASTERISKD_RTM_DELROUTE) &&
+            fallback_route_event(runtime, bytes + offset + sizeof(header),
+                header.length - sizeof(header))) {
+            asteriskd_network_schedule_ipv6(runtime, now_milliseconds);
         }
         if (result == ASTERISKD_CONFIG_IO) return result;
         if (result != 0) return network_note(runtime, NULL, true, now_milliseconds);
@@ -1021,11 +1117,7 @@ static int network_reopen(
         return ASTERISKD_CONFIG_IO;
     }
     int new_fd = -1;
-    if (runtime->backend->open(runtime->backend->context, runtime->groups,
-        ASTERISKD_NETWORK_RECEIVE_BUFFER_SIZE,
-        ASTERISKD_NETWORK_SOCKET_RAW | ASTERISKD_NETWORK_SOCKET_NONBLOCK |
-            ASTERISKD_NETWORK_SOCKET_CLOEXEC,
-        &new_fd) != 0 || new_fd < 0) {
+    if (network_socket_open(runtime, &new_fd) != 0 || new_fd < 0) {
         asteriskd_error_copy(error, error_size, "network reopen failed");
         return ASTERISKD_CONFIG_IO;
     }

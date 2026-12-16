@@ -162,6 +162,9 @@ struct asteriskd_system_supervisor {
     bool dns_regenerating, dns_drain_waiting;
     int dns_hot_stage, dns_hot_result;
     struct asteriskd_control_request dns_hot_request;
+    // Keep pending cleanup across a resident supervisor's cycle reset.
+    bool ipv6_scan_pending;
+    bool ipv6_cleanup_required;
     bool stop_requested;
     bool automatic_stop_pending;
     bool manual_stop_pending;
@@ -234,8 +237,7 @@ struct asteriskd_system_supervisor {
     struct system_rule_view owned_xtables[ASTERISKD_IP_FAMILY_COUNT][ASTERISKD_IP_TABLE_COUNT];
     bool owned_xtables_valid[ASTERISKD_IP_FAMILY_COUNT][ASTERISKD_IP_TABLE_COUNT];
     bool owned_snapshot_enabled;
-    bool verify_private_rules;
-    size_t verified_private_rule_count;
+    struct asteriskd_xtables_cursor *private_check;
     struct asteriskd_system_process_context process_context;
     struct asteriskd_readiness_backend readiness_backend;
     struct asteriskd_stop_backend stop_backend;
@@ -245,6 +247,7 @@ struct asteriskd_system_supervisor {
     int stop_result;
     struct asteriskd_network_runtime network;
     bool network_opened;
+    bool ipv6_initial_sync;
     struct asteriskd_network_effect_sink network_effect_sink;
     struct asteriskd_rules_runtime rules_runtime;
     struct asteriskd_rules_backend rules_backend;
@@ -329,9 +332,6 @@ int asteriskd_supervisor_xtables_zero(struct asteriskd_system_supervisor *system
     size_t argument_count);
 int asteriskd_supervisor_create_private_group(struct asteriskd_system_supervisor *system,
     const struct asteriskd_private_chain_group *group);
-int asteriskd_supervisor_verify_private_group_contents(
-    struct asteriskd_system_supervisor *system,
-    const struct asteriskd_private_chain_group *group);
 int asteriskd_supervisor_remove_private_group(struct asteriskd_system_supervisor *system,
     const struct asteriskd_private_chain_group *group);
 int asteriskd_supervisor_apply_hook_group(struct asteriskd_system_supervisor *system,
@@ -347,9 +347,8 @@ const struct asteriskd_private_chain_group *asteriskd_supervisor_find_private_gr
 const struct asteriskd_traffic_hook_group *asteriskd_supervisor_find_hook_group(
     const struct asteriskd_system_supervisor *system,
     const struct asteriskd_iptables_rule_resource *resource);
-int asteriskd_supervisor_probe_private_group(struct asteriskd_system_supervisor *system,
-    const struct asteriskd_private_chain_group *group, bool *all_present,
-    bool *any_present);
+int asteriskd_supervisor_probe_private_group(struct asteriskd_system_supervisor *,
+    const struct asteriskd_private_chain_group *, enum asteriskd_rules_slot_state *);
 int asteriskd_supervisor_ip_command(struct asteriskd_system_supervisor *system,
     enum asteriskd_ip_family family, const char *const *arguments,
     size_t argument_count, bool capture, int *exit_status);
@@ -424,6 +423,8 @@ int asteriskd_supervisor_network_effect_dispatch(void *opaque,
     const struct asteriskd_network_effect_request *request,
     char *error, size_t error_size);
 int asteriskd_supervisor_sync_ipv6_guard(struct asteriskd_system_supervisor *system);
+void asteriskd_supervisor_rules_verified(struct asteriskd_system_supervisor *,
+    bool *active, uint64_t *generation, uint32_t *categories);
 int asteriskd_supervisor_effect_rules(
     void *opaque, bool *active, uint64_t *generation, uint32_t *categories);
 
@@ -436,14 +437,17 @@ int asteriskd_supervisor_collect_local_address_set(
     struct asteriskd_system_supervisor *system,
     int family,
     struct asteriskd_address_set *set);
+void asteriskd_supervisor_ipv6_fallback_clear(struct asteriskd_system_supervisor *);
+void asteriskd_supervisor_ipv6_fallback_sync(struct asteriskd_system_supervisor *);
 int asteriskd_supervisor_capture_local_address_snapshot(
     struct asteriskd_system_supervisor *system);
 void asteriskd_supervisor_clear_local_address_snapshot(
     struct asteriskd_system_supervisor *system);
 int asteriskd_supervisor_reconcile_iptables_local_bypass(
-    struct asteriskd_system_supervisor *system, bool *changed);
+    struct asteriskd_system_supervisor *system, bool *changed, bool ipv6_only);
 int asteriskd_supervisor_reconcile_b2s_local_maps(
-    struct asteriskd_system_supervisor *system);
+    struct asteriskd_system_supervisor *system, bool ipv6_only);
+int asteriskd_supervisor_refresh_local_ipv6(struct asteriskd_system_supervisor *system);
 int asteriskd_supervisor_reconcile_hotspot_tc(struct asteriskd_system_supervisor *system);
 
 /* supervisor/supervisor_reconcile.c */

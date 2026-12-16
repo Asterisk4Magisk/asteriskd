@@ -6,6 +6,7 @@
 #if defined(__linux__) || defined(__ANDROID__)
 #include <errno.h>
 #include <fcntl.h>
+#include "network/netlink.h"
 #include <linux/genetlink.h>
 #include <linux/netlink.h>
 #include <linux/nl80211.h>
@@ -191,63 +192,17 @@ static int wifi_send_command(int fd, uint16_t family_id, uint8_t command,
     return wifi_send_bytes(fd, bytes, header->nlmsg_len);
 }
 
-static ssize_t wifi_receive_dump(int fd, void *bytes, size_t capacity) {
-    struct iovec vector = { .iov_base = bytes, .iov_len = capacity };
-    struct msghdr message;
-    memset(&message, 0, sizeof(message));
-    message.msg_iov = &vector;
-    message.msg_iovlen = 1U;
-    ssize_t count;
-    do {
-        count = recvmsg(fd, &message, 0);
-    } while (count < 0 && errno == EINTR);
-    if (count == 0) errno = EIO;
-    if (count <= 0) return -1;
-    if ((message.msg_flags & MSG_TRUNC) != 0) {
-        errno = ENOBUFS;
-        return -1;
-    }
-    return count;
-}
-
-/* A dump is usable only after a successful DONE, not after an ACK or a
- * partial snapshot interrupted by an interface change. */
-static int wifi_dump_status(const struct nlmsghdr *header) {
-    if ((header->nlmsg_flags & NLM_F_DUMP_INTR) != 0) {
-        errno = EAGAIN;
-        return -1;
-    }
-    if (header->nlmsg_type == NLMSG_OVERRUN) {
-        errno = ENOBUFS;
-        return -1;
-    }
-    if (header->nlmsg_type != NLMSG_DONE && header->nlmsg_type != NLMSG_ERROR) return 0;
-    size_t payload = header->nlmsg_len - NLMSG_HDRLEN;
-    if ((header->nlmsg_type == NLMSG_ERROR && payload < sizeof(struct nlmsgerr)) ||
-        (payload != 0U && payload < sizeof(int))) {
-        errno = EPROTO;
-        return -1;
-    }
-    int result = 0;
-    if (payload >= sizeof(result)) memcpy(&result, NLMSG_DATA(header), sizeof(result));
-    if (result != 0) {
-        errno = result < 0 && result >= -4095 ? -result : EPROTO;
-        return -1;
-    }
-    return header->nlmsg_type == NLMSG_DONE ? 1 : 0;
-}
-
 static int wifi_receive_interfaces(int fd, uint16_t family_id, uint32_t sequence,
     uint32_t *interfaces, size_t *interface_count) {
     unsigned char bytes[WIFI_NETLINK_BUFFER_SIZE];
     for (;;) {
-        ssize_t count = wifi_receive_dump(fd, bytes, sizeof(bytes));
+        ssize_t count = asteriskd_netlink_receive(fd, bytes, sizeof(bytes), 0);
         if (count <= 0) return -1;
         size_t remaining = (size_t)count;
         for (struct nlmsghdr *header = (struct nlmsghdr *)bytes;
                 NLMSG_OK(header, remaining); header = NLMSG_NEXT(header, remaining)) {
             if (header->nlmsg_seq != sequence) continue;
-            int status = wifi_dump_status(header);
+            int status = asteriskd_netlink_dump_status(header);
             if (status != 0) return status > 0 ? 0 : -1;
             if (header->nlmsg_type != family_id ||
                 header->nlmsg_len < NLMSG_HDRLEN + GENL_HDRLEN) continue;
@@ -339,13 +294,13 @@ static int wifi_receive_scan(int fd, uint16_t family_id, uint32_t sequence,
     bool *connected, struct asteriskd_wifi_identity *identity) {
     unsigned char bytes[WIFI_NETLINK_BUFFER_SIZE];
     for (;;) {
-        ssize_t count = wifi_receive_dump(fd, bytes, sizeof(bytes));
+        ssize_t count = asteriskd_netlink_receive(fd, bytes, sizeof(bytes), 0);
         if (count <= 0) return -1;
         size_t remaining = (size_t)count;
         for (struct nlmsghdr *header = (struct nlmsghdr *)bytes;
                 NLMSG_OK(header, remaining); header = NLMSG_NEXT(header, remaining)) {
             if (header->nlmsg_seq != sequence) continue;
-            int status = wifi_dump_status(header);
+            int status = asteriskd_netlink_dump_status(header);
             if (status != 0) return status > 0 ? 0 : -1;
             if (header->nlmsg_type != family_id ||
                 header->nlmsg_len < NLMSG_HDRLEN + GENL_HDRLEN) continue;

@@ -27,7 +27,7 @@ with the source root on the include path (`-I<root>`).
 | `rules/` | Rule plans for TPROXY, TUN, local bypass and runtime slots, rule batches, TC install plans and netlink, TUN compatibility |
 | `network/` | Network reconciliation, hotspot offload policy, the AEN1 DNS companion client |
 | `service/` | Service control: Wi-Fi rules, schedules (cron) and the lock screen (keyguard) listener |
-| `supervisor/` | Linux supervisor: reactor backend, children, cleanup (`supervisor.c`); root actions and `iptables-restore --noflush` batches (`supervisor_action.c`); rtnetlink rules/routes and the tethering offload probe (`supervisor_rtnl.c`); iptables rendering and snapshots (`supervisor_xtables.c`); TC (`supervisor_tc.c`); routes, BPF pins and sysctl (`supervisor_rules.c`); matcher/helper start, network open and hotspot offload (`supervisor_network.c`); owned-resource reconciliation (`supervisor_reconcile.c`); DNS enhancement transitions (`supervisor_dns.c`) |
+| `supervisor/` | Linux supervisor: reactor backend, children, cleanup (`supervisor.c`); root actions and `iptables-restore --noflush` batches (`supervisor_action.c`); rtnetlink rules/routes and the tethering offload probe (`supervisor_rtnl.c`); UID-scoped IPv6 fallback (`supervisor_ipv6.c`); iptables rendering and snapshots (`supervisor_xtables.c`); TC (`supervisor_tc.c`); routes, BPF pins and sysctl (`supervisor_rules.c`); matcher/helper start, network open and hotspot offload (`supervisor_network.c`); owned-resource reconciliation (`supervisor_reconcile.c`); DNS enhancement transitions (`supervisor_dns.c`) |
 | `shared/` | Contracts kept byte-identical with bpf2socks |
 
 `asteriskd.h` is the shared module interface. `supervisor/supervisor.h` is private
@@ -243,9 +243,34 @@ operator or a later normal service action to handle.
 One reactor owns signals, control clients, child setup/log/pidfd events,
 route-netlink input, debounce deadlines, readiness, action commands, and stop
 deadlines. Netlink subscribes before the initial snapshot, drains to `EAGAIN`,
-and performs a full reconcile for routing changes after the 1500 ms trailing
-debounce or any integrity loss. Events used only by the system IPv6 guard do
-not schedule a full rules reconcile.
+and debounces network events for 1500 ms. Ordinary address changes and
+integrity loss trigger full reconciliation. Changes confined to the synthetic
+address refresh IPv6 local bypass rules or the BPF IPv6 local address map.
+IPv6 fallback route and rule events alone only refresh the fallback. IPv6
+guard events alone use the immediate effect path.
+
+TPROXY and TUN2SOCKS use priority `12999` for IPv4 and IPv6 proxy marks,
+including intercepted DNS. With `enableIpv6`, these modes and BPF2SOCKS can
+supply an IPv6 source on an unrestricted IPv4-only default uplink. The
+supervisor adds `2001:db8:a57e:7269::<ifindex>/128` and a `2000::/3` route
+in table `28661`. At priority `31990` each merged proxy UID range gets two
+`iif lo` rules for unbound sockets and the current netId. Direct marks and
+forced bypass UIDs are excluded. The address remains visible to applications
+enumerating interfaces. Normal network routes take precedence.
+
+After acquiring the listener the supervisor removes stale fallback resources
+by their current identities. It schedules the first sync on entering running,
+after startup verification and DNS activation. Each sync and cleanup has a
+1500 ms netlink budget. The supervisor checks the UID selectors before adding
+the route and reads back its preferred source afterwards. If the kernel lacks
+these capabilities, ordinary proxy routing continues. Other failures, including
+an uplink with IPv6 temporarily disabled, get one debounced retry and then
+wait for an uplink change. A native IPv6 address or default route on the
+uplink withdraws the fallback, as does quiescing traffic. Real addresses
+take precedence at the local address limit.
+An incomplete startup scan is retried even with IPv6 disabled. Cleanup
+remains pending across partial writes and is retried before the supervisor
+releases the listener.
 
 `disableSystemIpv6` disables IPv6 only on netd data networks available to
 ordinary applications. The guard identifies them from IPv6 FIB rules: a global

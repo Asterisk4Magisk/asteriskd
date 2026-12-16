@@ -8,35 +8,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-static int render_uid_array(
-    struct asteriskd_text_writer *writer,
-    const uint32_t *values,
-    size_t count,
-    bool add_whitelist_system_uids) {
-    if (count > SIZE_MAX / sizeof(uint32_t) - 2U) return ASTERISKD_CONFIG_INVALID;
-    size_t capacity = count + (add_whitelist_system_uids ? 2U : 0U);
-    uint32_t *sorted = capacity == 0U ? NULL : malloc(capacity * sizeof(*sorted));
-    if (capacity != 0U && sorted == NULL) return ASTERISKD_CONFIG_NO_MEMORY;
-    if (count != 0U) memcpy(sorted, values, count * sizeof(*sorted));
-    size_t length = count;
-    if (add_whitelist_system_uids) {
-        sorted[length++] = 0U;
-        sorted[length++] = 1052U;
-    }
-    qsort(sorted, length, sizeof(*sorted), asteriskd_compare_u32);
-    asteriskd_text_writer_literal(writer, "[");
-    bool first = true;
-    for (size_t index = 0U; index < length; ++index) {
-        if (index != 0U && sorted[index] == sorted[index - 1U]) continue;
-        if (!first) asteriskd_text_writer_literal(writer, ",");
-        asteriskd_text_writer_format(writer, "%u", sorted[index]);
-        first = false;
-    }
-    asteriskd_text_writer_literal(writer, "]");
-    free(sorted);
-    return writer->result;
-}
-
 static int render_direct_family(
     const char values[][ASTERISKD_MAX_CIDR],
     size_t count,
@@ -78,16 +49,9 @@ static int matcher_render_documents(
         asteriskd_error_copy(error, error_size, "invalid matcher descriptor configuration");
         return ASTERISKD_CONFIG_INVALID;
     }
-    int mode = config->app_policy_mode == ASTERISKD_APP_POLICY_BLACKLIST ? 0 :
-        config->app_policy_mode == ASTERISKD_APP_POLICY_WHITELIST ? 1 : 2;
     struct asteriskd_text_writer writer = {0};
-    asteriskd_text_writer_format(&writer, "{\"version\":1,\"mode\":%d,\"uids\":", mode);
-    int result = render_uid_array(&writer, config->uids, config->uid_count,
-        config->app_policy_mode == ASTERISKD_APP_POLICY_WHITELIST);
-    if (result == 0) {
-        asteriskd_text_writer_literal(&writer, ",\"bypassUids\":");
-        result = render_uid_array(&writer, config->bypass_uids, config->bypass_uid_count, false);
-    }
+    asteriskd_text_writer_literal(&writer, "{\"version\":1,");
+    int result = asteriskd_text_writer_policy(&writer, config);
     if (result == 0) {
         asteriskd_text_writer_format(&writer,
             ",\"bypassDirectCidrs\":%s,\"enableIpv6\":%s,"

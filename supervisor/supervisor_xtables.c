@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0
 
 #include "supervisor/supervisor.h"
+#include "core/policy.h"
 
 #if defined(__linux__) || defined(__ANDROID__)
 
@@ -75,25 +76,13 @@ int asteriskd_supervisor_xtables_zero(struct asteriskd_system_supervisor *system
     enum asteriskd_ip_family family, enum asteriskd_ip_table table,
     const char *operation, const char *chain, const char *const *arguments,
     size_t argument_count) {
-    const char *effective_operation = operation;
-    if (system->verify_private_rules) {
-        if (strcmp(operation, "-A") != 0) return -1;
-        effective_operation = "-C";
-        if (system->rule_snapshot.phase == SYSTEM_RULE_SNAPSHOT_BEFORE_APPLY ||
-            system->rule_snapshot.phase == SYSTEM_RULE_SNAPSHOT_AFTER_APPLY) {
-            const struct system_rule_view *view =
-                &system->rule_snapshot.xtables[family][table];
-            size_t matches = 0U;
-            size_t position = 0U;
-            if (!view->present || asteriskd_xtables_rule_output_locate(
-                    view->bytes, view->length, chain, arguments, argument_count,
-                    &matches, &position) != 0 || matches != 1U) return -1;
-            ++system->verified_private_rule_count;
-            return 0;
-        }
+    if (system->private_check) {
+        return !strcmp(operation, "-A") && !strcmp(chain, system->private_check->chain) &&
+            asteriskd_xtables_cursor_expect(system->private_check, arguments, argument_count)
+            ? 0 : -1;
     }
     if (system->rule_commands.active) {
-        if (system->verify_private_rules || system_xtables_path(family) == NULL ||
+        if (system_xtables_path(family) == NULL ||
             asteriskd_supervisor_table_name(table) == NULL ||
             argument_count > 24U || (argument_count != 0U && arguments == NULL)) return -1;
         // Queued as an iptables-restore line for the table's single commit.
@@ -111,7 +100,7 @@ int asteriskd_supervisor_xtables_zero(struct asteriskd_system_supervisor *system
                 [family][table], tokens);
     }
     int exit_status = -1;
-    int run_result = asteriskd_supervisor_xtables(system, family, table, effective_operation, chain,
+    int run_result = asteriskd_supervisor_xtables(system, family, table, operation, chain,
         arguments, argument_count, &exit_status);
     int result = run_result == 0 && exit_status == 0 ? 0 : -1;
     if (result != 0) {
@@ -123,14 +112,11 @@ int asteriskd_supervisor_xtables_zero(struct asteriskd_system_supervisor *system
             "xtables command failed: family=%s table=%s operation=%s chain=%s runner=%d "
             "exitStatus=%d stderr=%s",
             family == ASTERISKD_IP_FAMILY_IPV6 ? "ipv6" : "ipv4",
-            table_name == NULL ? "invalid" : table_name, effective_operation, chain,
+            table_name == NULL ? "invalid" : table_name, operation, chain,
             run_result, exit_status, run_result == 0 ? stderr_summary : "none");
         if (asteriskd_supervisor_message_fit(message, sizeof(message), written)) {
             asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_RULES, message);
         }
-    }
-    if (result == 0 && system->verify_private_rules) {
-        ++system->verified_private_rule_count;
     }
     return result;
 }
@@ -203,12 +189,6 @@ static int system_dns_owner_direct(struct asteriskd_system_supervisor *system,
 
 static int system_append_uid_return(struct asteriskd_system_supervisor *system,
     enum asteriskd_ip_family family, const char *chain, uint32_t uid, bool forced) {
-    if (!forced) {
-        // Forced bypass already returned this UID before DNS and ordinary routing.
-        const struct asteriskd_config *config = &system->loaded_config.config;
-        for (size_t i = 0U; i < config->bypass_uid_count; ++i)
-            if (config->bypass_uids[i] == uid) return 0;
-    }
     char uid_text[16U];
     if (snprintf(uid_text, sizeof(uid_text), "%" PRIu32, uid) <= 0) return -1;
     if (forced && system_dns_owner_direct(system,family,chain,"--uid-owner",uid_text) != 0) return -1;
@@ -340,57 +320,21 @@ static int system_append_dns_mark(struct asteriskd_system_supervisor *system,
         system_append_dns_mark_protocol(system, family, chain, bypass_core_gid, "tcp") == 0 ? 0 : -1;
 }
 
-static int system_append_established_tcp6_dns(struct asteriskd_system_supervisor *system,
-    enum asteriskd_ip_family family, const char *chain, const char *input_interface,
-    bool require_mark) {
-    if (family != ASTERISKD_IP_FAMILY_IPV6) return 0;
-    // The SYN already created a request socket under the original DNS tuple.
-    // Let TCP receive later packets directly: old IPv6 kernels leave the
-    // request's no_srccheck unset, so TPROXY can drop its completing ACK.
-    // Require a tuple socket: older kernels keep requests only on the listener.
-    const char *match[] = {"-p", "tcp", "-m", "tcp", "--dport", "53",
-        "!", "--tcp-flags", "FIN,SYN,RST,ACK", "SYN",
-        "-m", "conntrack", "--ctstate", "ESTABLISHED", "-m", "socket"};
-    const char *arguments[24];
-    size_t count = 0U;
-    if (input_interface != NULL) {
-        arguments[count++] = "-i"; arguments[count++] = input_interface;
-    }
-    memcpy(arguments + count, match, sizeof(match));
-    count += sizeof(match) / sizeof(match[0]);
-    if (require_mark) {
-        arguments[count++] = "-m"; arguments[count++] = "mark";
-        arguments[count++] = "--mark"; arguments[count++] = ASTERISKD_ROUTE_MATCH;
-    } else {
-        // Forwarded DNS has no OUTPUT mark; retain local routing when skipping TPROXY.
-        const char *mark[] = {"-j", "MARK", "--set-xmark", ASTERISKD_ROUTE_MATCH};
-        memcpy(arguments + count, mark, sizeof(mark));
-        if (asteriskd_supervisor_xtables_zero(system, family, ASTERISKD_IP_TABLE_MANGLE,
-                "-A", chain, arguments, count + 4U) != 0) return -1;
-    }
-    arguments[count++] = "-j"; arguments[count++] = "RETURN";
-    return asteriskd_supervisor_xtables_zero(system, family, ASTERISKD_IP_TABLE_MANGLE,
-        "-A", chain, arguments, count);
-}
-
 static int system_append_dns_tproxy(struct asteriskd_system_supervisor *system,
     enum asteriskd_ip_family family, const char *chain) {
     char port[8U];
     if (snprintf(port, sizeof(port), "%u",
             (unsigned)system->loaded_config.config.transparent_port) <= 0) return -1;
-    const char *arguments[] = {"-p", "udp", "-m", "udp", "--dport", "53",
-        "-j", "TPROXY", "--on-port", port, "--on-ip",
-        family == ASTERISKD_IP_FAMILY_IPV4 ? "0.0.0.0" : "::",
-        "--tproxy-mark", ASTERISKD_ROUTE_MATCH};
-    if (asteriskd_supervisor_xtables_zero(system, family, ASTERISKD_IP_TABLE_MANGLE,
-            "-A", chain, arguments, sizeof(arguments) / sizeof(arguments[0])) != 0) return -1;
-    if (system_append_established_tcp6_dns(system, family, chain, NULL, false) != 0) return -1;
-    const char *tcp[] = {"-p", "tcp", "-m", "tcp", "--dport", "53",
-        "-j", "TPROXY", "--on-port", port, "--on-ip",
-        family == ASTERISKD_IP_FAMILY_IPV4 ? "0.0.0.0" : "::",
-        "--tproxy-mark", ASTERISKD_ROUTE_MATCH};
-    return asteriskd_supervisor_xtables_zero(system, family, ASTERISKD_IP_TABLE_MANGLE,
-        "-A", chain, tcp, sizeof(tcp) / sizeof(tcp[0]));
+    for (unsigned protocol_index = 0; protocol_index < 2; ++protocol_index) {
+        const char *protocol = protocol_index ? "tcp" : "udp";
+        const char *arguments[] = {"-p", protocol, "-m", protocol, "--dport", "53",
+            "-j", "TPROXY", "--on-port", port, "--on-ip",
+            family == ASTERISKD_IP_FAMILY_IPV4 ? "0.0.0.0" : "::",
+            "--tproxy-mark", ASTERISKD_ROUTE_MATCH};
+        if (asteriskd_supervisor_xtables_zero(system, family, ASTERISKD_IP_TABLE_MANGLE,
+                "-A", chain, arguments, sizeof(arguments) / sizeof(arguments[0])) != 0) return -1;
+    }
+    return 0;
 }
 
 static int system_populate_local_chain(struct asteriskd_system_supervisor *system,
@@ -441,9 +385,9 @@ static int system_append_policy_output(struct asteriskd_system_supervisor *syste
     }
     if (!config->dns_enhancement && system_append_gid_return(system, family, chain) != 0) return -1;
     if (config->app_policy_mode == ASTERISKD_APP_POLICY_WHITELIST) {
-        for (size_t index = 0U; index < config->uid_count + 2U; ++index) {
-            uint32_t uid = index < config->uid_count ? config->uids[index] :
-                index == config->uid_count ? 0U : 1052U;
+        struct asteriskd_uid_cursor cursor = {0};
+        uint32_t uid;
+        while (asteriskd_uid_next(config, &cursor, &uid)) {
             char uid_text[16U];
             if (snprintf(uid_text, sizeof(uid_text), "%" PRIu32, uid) <= 0 ||
                 system_append_mark(system, family, chain, "tcp", uid_text,
@@ -546,11 +490,9 @@ static int system_populate_dns_uid_chain(struct asteriskd_system_supervisor *sys
         if (asteriskd_supervisor_xtables_zero(system, family, ASTERISKD_IP_TABLE_MANGLE, "-A",
                 chain, direct, sizeof(direct) / sizeof(direct[0])) != 0)
             return -1;
-        size_t count = config->uid_count + (whitelist ? 2U : 0U);
-        for (size_t i = 0; i < count; ++i) {
-            uint32_t uid = i < config->uid_count ? config->uids[i]
-                : i == config->uid_count         ? 0U
-                                                 : 1052U;
+        struct asteriskd_uid_cursor cursor = {0};
+        uint32_t uid;
+        while (asteriskd_uid_next(config, &cursor, &uid)) {
             char text[16];
             if (snprintf(text, sizeof(text), "%" PRIu32, uid) <= 0) return -1;
             const char *args[] = {"-m", "owner", "--uid-owner", text, "-j",
@@ -576,9 +518,6 @@ static int system_enhanced_dns_prerouting(struct asteriskd_system_supervisor *sy
         if (system_dns_output_rule(
                 system, family, chain, protocol, ASTERISKD_DNS_DIRECT_MATCH, NULL, false) != 0)
             return -1;
-        if (tproxy && protocol_index &&
-            system_append_established_tcp6_dns(system, family, chain, "lo", true) != 0)
-            return -1;
         const char *args[] = {"-i", "lo", "-p", protocol, "-m", protocol, "--dport", "53", "-m",
             "mark", "--mark", ASTERISKD_ROUTE_MATCH, "-j", "TPROXY", "--on-port", port, "--on-ip",
             family == ASTERISKD_IP_FAMILY_IPV4 ? "0.0.0.0" : "::", "--tproxy-mark",
@@ -597,10 +536,6 @@ static int system_enhanced_dns_prerouting(struct asteriskd_system_supervisor *sy
     for (size_t i = 0; i < config->hotspot_interface_count; ++i) {
         for (unsigned protocol_index = 0; protocol_index < 2; ++protocol_index) {
             const char *protocol = protocol_index ? "tcp" : "udp";
-            if (tproxy && protocol_index &&
-                system_append_established_tcp6_dns(
-                    system, family, chain, config->hotspot_interfaces[i], false) != 0)
-                return -1;
             const char *args[20] = {"-i", config->hotspot_interfaces[i], "-p", protocol,
                 "-m", protocol, "--dport", "53", "-j"};
             size_t count = 9;
@@ -709,36 +644,6 @@ static int system_populate_tproxy_prerouting(
     return 0;
 }
 
-static int system_populate_tproxy_output(struct asteriskd_system_supervisor *system,
-    enum asteriskd_ip_family family, const char *chain, const char *local_begin,
-    const char *local_end) {
-    const struct asteriskd_config *config = &system->loaded_config.config;
-    if (family == ASTERISKD_IP_FAMILY_IPV6 && !config->enable_ipv6) {
-        if (!config->dns_enhancement && !config->enable_local_dns) return 0;
-        if (system_append_gid_return(system, family, chain) != 0) return -1;
-        for (size_t i = 0; i < config->bypass_uid_count; ++i)
-            if (system_append_uid_return(system, family, chain, config->bypass_uids[i], true) != 0)
-                return -1;
-        if (!config->dns_enhancement) return system_append_dns_mark(system, family, chain, true);
-        return system_enhanced_dns_output(system, family, chain);
-    }
-    if (system_populate_common_output_prefix(system, family, chain, local_begin, local_end) != 0)
-        return -1;
-    if (!config->matcher.enabled && config->app_policy_mode == ASTERISKD_APP_POLICY_BLACKLIST) {
-        for (size_t remaining = config->uid_count; remaining > 0U; --remaining) {
-            if (system_append_uid_return(
-                    system, family, chain, config->uids[remaining - 1U], false) != 0)
-                return -1;
-        }
-    }
-    for (size_t index = 0U; index < config->ignored_interface_count; ++index) {
-        if (system_append_return_interface(
-                system, family, chain, false, config->ignored_interfaces[index]) != 0)
-            return -1;
-    }
-    return system_append_policy_output(system, family, chain);
-}
-
 static int system_populate_tun_prerouting(
     struct asteriskd_system_supervisor *system, enum asteriskd_ip_family family,
     const char *chain, const char *local_begin, const char *local_end) {
@@ -778,11 +683,10 @@ static int system_populate_tun_prerouting(
     return 0;
 }
 
-static int system_populate_tun_output(struct asteriskd_system_supervisor *system,
+static int system_populate_proxy_output(struct asteriskd_system_supervisor *system,
     enum asteriskd_ip_family family, const char *chain, const char *local_begin,
-    const char *local_end) {
+    const char *local_end, const char *tunnel) {
     const struct asteriskd_config *config = &system->loaded_config.config;
-    const char *tunnel = config->helper.value.hev.tunnel_name;
     if (family == ASTERISKD_IP_FAMILY_IPV6 && !config->enable_ipv6) {
         if (!config->dns_enhancement && !config->enable_local_dns) return 0;
         if (system_append_gid_return(system, family, chain) != 0) return -1;
@@ -795,13 +699,13 @@ static int system_populate_tun_output(struct asteriskd_system_supervisor *system
     if (system_populate_common_output_prefix(system, family, chain, local_begin, local_end) != 0)
         return -1;
     if (!config->matcher.enabled && config->app_policy_mode == ASTERISKD_APP_POLICY_BLACKLIST) {
-        for (size_t remaining = config->uid_count; remaining > 0U; --remaining) {
-            if (system_append_uid_return(
-                    system, family, chain, config->uids[remaining - 1U], false) != 0)
-                return -1;
-        }
+        struct asteriskd_uid_cursor cursor = {0};
+        uint32_t uid;
+        while (asteriskd_uid_next(config, &cursor, &uid))
+            if (system_append_uid_return(system, family, chain, uid, false) != 0) return -1;
     }
-    if (system_append_return_interface(system, family, chain, false, tunnel) != 0) return -1;
+    if (tunnel && system_append_return_interface(system, family, chain, false, tunnel) != 0)
+        return -1;
     for (size_t index = 0U; index < config->ignored_interface_count; ++index) {
         if (system_append_return_interface(
                 system, family, chain, false, config->ignored_interfaces[index]) != 0)
@@ -829,8 +733,7 @@ static int system_populate_private_chain(
                 system, family, chain, local_begin, local_end);
         }
         if (strstr(chain, "OUTPUT") != NULL) {
-            return system_populate_tproxy_output(system, family, chain,
-                local_begin, local_end);
+            return system_populate_proxy_output(system, family, chain, local_begin, local_end, NULL);
         }
         return -1;
     }
@@ -840,7 +743,8 @@ static int system_populate_private_chain(
                 system, family, chain, local_begin, local_end);
         }
         if (strstr(chain, "OUTPUT") != NULL) {
-            return system_populate_tun_output(system, family, chain, local_begin, local_end);
+            return system_populate_proxy_output(system, family, chain, local_begin, local_end,
+                system->loaded_config.config.helper.value.hev.tunnel_name);
         }
         if (strstr(chain, "FORWARD") != NULL) {
             const struct asteriskd_config *config = &system->loaded_config.config;
@@ -915,21 +819,14 @@ int asteriskd_supervisor_create_private_group(struct asteriskd_system_supervisor
     return 0;
 }
 
-static int system_verify_private_chain_contents(
+static int system_probe_private_chain(
     struct asteriskd_system_supervisor *system,
     const struct asteriskd_private_chain_group *group,
-    const char *chain) {
-    if (system->verify_private_rules) return -1;
-    system->verify_private_rules = true;
-    system->verified_private_rule_count = 0U;
-    int populated = system_populate_private_chain(system, group, chain);
-    size_t expected_rule_count = system->verified_private_rule_count;
-    system->verify_private_rules = false;
-    system->verified_private_rule_count = 0U;
-    if (populated != 0) return -1;
-
-    const char *observed = system->action_stdout;
-    size_t observed_length = system->action_stdout_length;
+    const char *chain, enum asteriskd_rules_slot_state *state) {
+    *state = ASTERISKD_RULES_SLOT_FOREIGN;
+    if (system->private_check) return -1;
+    const char *observed;
+    size_t observed_length;
     bool snapshot_active =
         system->rule_snapshot.phase == SYSTEM_RULE_SNAPSHOT_BEFORE_APPLY ||
         system->rule_snapshot.phase == SYSTEM_RULE_SNAPSHOT_AFTER_APPLY;
@@ -943,30 +840,52 @@ static int system_verify_private_chain_contents(
         int exit_status = -1;
         if (asteriskd_supervisor_xtables_run(system, group->family, group->table,
                 "-S", chain, NULL, 0U, true, &exit_status) != 0 ||
-            exit_status != 0 || system->action_stdout_overflow) return -1;
+            system->action_stdout_overflow) return -1;
+        if (exit_status == 1) {
+            *state = ASTERISKD_RULES_SLOT_ABSENT;
+            return 0;
+        }
+        if (exit_status != 0) return -1;
         observed = system->action_stdout;
         observed_length = system->action_stdout_length;
     }
-    if (asteriskd_xtables_private_chain_shape_valid(
-            observed, observed_length,
-            chain, expected_rule_count)) return 0;
+    struct asteriskd_xtables_cursor cursor;
+    if (asteriskd_xtables_cursor_init(&cursor, observed, observed_length, chain)) return -1;
+    system->private_check = &cursor;
+    int populated = system_populate_private_chain(system, group, chain);
+    system->private_check = NULL;
+    if (!populated && asteriskd_xtables_cursor_complete(&cursor)) {
+        *state = ASTERISKD_RULES_SLOT_OWNED;
+        return 0;
+    }
+    // Only a clean end of the listing can prove absence. A parse error or
+    // a partial match must never authorize recreation of an existing chain.
+    if (cursor.exhausted && !cursor.rules && !cursor.declarations) {
+        *state = ASTERISKD_RULES_SLOT_ABSENT;
+        return 0;
+    }
     char message[256U];
     int written = snprintf(message, sizeof(message),
-        "private chain shape mismatch: chain=%s expectedRules=%zu outputBytes=%zu",
-        chain, expected_rule_count, observed_length);
+        "private chain mismatch: chain=%s checkedRules=%zu outputBytes=%zu",
+        chain, cursor.rules, observed_length);
     if (asteriskd_supervisor_message_fit(message, sizeof(message), written)) {
         (void)asteriskd_log_line(&system->logger, ASTERISKD_LOG_LEVEL_ERROR,
             ASTERISKD_COMPONENT_RULES, ASTERISKD_LOG_EVENT_DIAGNOSTIC, message);
     }
-    return -1;
+    return 0;
 }
 
-int asteriskd_supervisor_verify_private_group_contents(
-    struct asteriskd_system_supervisor *system,
-    const struct asteriskd_private_chain_group *group) {
+int asteriskd_supervisor_probe_private_group(struct asteriskd_system_supervisor *system,
+    const struct asteriskd_private_chain_group *group, enum asteriskd_rules_slot_state *state) {
+    if (!state || !group->name_count) return -1;
     for (size_t index = 0U; index < group->name_count; ++index) {
-        if (system_verify_private_chain_contents(
-                system, group, group->names[index]) != 0) return -1;
+        enum asteriskd_rules_slot_state current;
+        if (system_probe_private_chain(system, group, group->names[index], &current)) return -1;
+        if (current == ASTERISKD_RULES_SLOT_FOREIGN || (index && current != *state)) {
+            *state = ASTERISKD_RULES_SLOT_FOREIGN;
+            return 0;
+        }
+        *state = current;
     }
     return 0;
 }
@@ -1130,37 +1049,6 @@ const struct asteriskd_traffic_hook_group *asteriskd_supervisor_find_hook_group(
         }
     }
     return NULL;
-}
-
-int asteriskd_supervisor_probe_private_group(struct asteriskd_system_supervisor *system,
-    const struct asteriskd_private_chain_group *group, bool *all_present,
-    bool *any_present) {
-    *all_present = true;
-    *any_present = false;
-    bool snapshot_active =
-        system->rule_snapshot.phase == SYSTEM_RULE_SNAPSHOT_BEFORE_APPLY ||
-        system->rule_snapshot.phase == SYSTEM_RULE_SNAPSHOT_AFTER_APPLY;
-    const struct system_rule_view *view =
-        &system->rule_snapshot.xtables[group->family][group->table];
-    for (size_t index = 0U; index < group->name_count; ++index) {
-        if (snapshot_active) {
-            size_t declarations = 0U;
-            size_t rules = 0U;
-            if (!view->present || asteriskd_xtables_private_chain_counts(
-                    view->bytes, view->length, group->names[index],
-                    &declarations, &rules) != 0) return -1;
-            if (declarations != 0U || rules != 0U) *any_present = true;
-            if (declarations != 1U) *all_present = false;
-            continue;
-        }
-        int exit_status = -1;
-        if (asteriskd_supervisor_xtables(system, group->family, group->table, "-S",
-                group->names[index], NULL, 0U, &exit_status) != 0 ||
-            (exit_status != 0 && exit_status != 1)) return -1;
-        if (exit_status == 0) *any_present = true;
-        else *all_present = false;
-    }
-    return 0;
 }
 
 int asteriskd_supervisor_ip_command(struct asteriskd_system_supervisor *system,

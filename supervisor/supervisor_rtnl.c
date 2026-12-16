@@ -13,13 +13,13 @@
 
 #if defined(__linux__) || defined(__ANDROID__)
 
-#include <linux/fib_rules.h>
+#include "supervisor/rtnl.h"
+#include "network/netlink.h"
 #include <linux/if_ether.h>
 #include <linux/pkt_cls.h>
 #include <stdarg.h>
 
 #define RTNL_RECEIVE_BUFFER 65536U
-#define RTNL_REQUEST_ATTRIBUTES 256U
 #define RTNL_DUMP_ATTEMPTS 3
 
 /* Renders into the supervisor's captured stdout, growing it on demand. */
@@ -29,24 +29,11 @@ struct rtnl_output {
     bool overflow;
 };
 
-struct rtnl_request {
-    struct nlmsghdr header;
-    union {
-        struct rtmsg route;
-        struct fib_rule_hdr rule;
-        struct rtgenmsg generic;
-        struct tcmsg filter;
-    } body;
-    unsigned char attributes[RTNL_REQUEST_ATTRIBUTES];
-};
-
 struct rtnl_destination {
     bool present;
     unsigned char length;
     unsigned char address[16U];
 };
-
-typedef int (*rtnl_message_callback)(const struct nlmsghdr *, void *);
 
 static uint32_t rtnl_sequence;
 
@@ -83,20 +70,31 @@ static size_t rtnl_address_bytes(int family) {
     return family == AF_INET ? 4U : 16U;
 }
 
-static int rtnl_open(void) {
-    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
-    if (fd < 0) return -1;
+struct rtnl_socket rtnl_open(int budget_ms) {
+    struct rtnl_socket sock = {.fd = -1};
+    if (budget_ms > 0) {
+        if (asteriskd_supervisor_runtime_clock(NULL, &sock.deadline_ms)) return sock;
+        sock.deadline_ms += budget_ms;
+    }
+    sock.fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+    if (sock.fd < 0) return sock;
     struct timeval timeout = {.tv_sec = 2, .tv_usec = 0};
     struct sockaddr_nl local = {.nl_family = AF_NETLINK};
-    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0 ||
-        bind(fd, (struct sockaddr *)&local, sizeof(local)) != 0) {
-        (void)close(fd);
-        return -1;
+    if (setsockopt(sock.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0 ||
+        bind(sock.fd, (struct sockaddr *)&local, sizeof(local)) != 0) {
+        (void)close(sock.fd);
+        sock.fd = -1;
     }
-    return fd;
+    return sock;
 }
 
-static int rtnl_attribute_add(struct rtnl_request *request, uint16_t type,
+static int rtnl_remaining_ms(struct rtnl_socket sock) {
+    int64_t now;
+    if (asteriskd_supervisor_runtime_clock(NULL, &now) || now >= sock.deadline_ms) return 0;
+    return (int)(sock.deadline_ms - now);
+}
+
+int rtnl_attribute_add(struct rtnl_request *request, uint16_t type,
     const void *data, size_t length) {
     size_t attribute_length = RTA_LENGTH(length);
     size_t offset = NLMSG_ALIGN(request->header.nlmsg_len);
@@ -109,7 +107,7 @@ static int rtnl_attribute_add(struct rtnl_request *request, uint16_t type,
     return 0;
 }
 
-static int rtnl_attribute_u32(struct rtnl_request *request, uint16_t type, uint32_t value) {
+int rtnl_attribute_u32(struct rtnl_request *request, uint16_t type, uint32_t value) {
     return rtnl_attribute_add(request, type, &value, sizeof(value));
 }
 
@@ -117,36 +115,50 @@ static int rtnl_attribute_u32(struct rtnl_request *request, uint16_t type, uint3
  * Sends one request and consumes its replies. Returns 0 on success, a positive
  * errno when the kernel rejected the request, and -1 on a transport failure.
  */
-static int rtnl_transact(int fd, struct nlmsghdr *request,
+int rtnl_transact(struct rtnl_socket sock, struct nlmsghdr *request,
     rtnl_message_callback callback, void *context) {
     request->nlmsg_seq = ++rtnl_sequence;
     request->nlmsg_pid = 0U;
     struct sockaddr_nl kernel = {.nl_family = AF_NETLINK};
+    // The optional operation shares a deadline across all writes, ACKs and dumps.
+    int flags = sock.deadline_ms ? MSG_DONTWAIT : 0;
     ssize_t sent;
     do {
-        sent = sendto(fd, request, request->nlmsg_len, 0,
+        if (sock.deadline_ms && !rtnl_remaining_ms(sock)) return -1;
+        sent = sendto(sock.fd, request, request->nlmsg_len, flags,
             (struct sockaddr *)&kernel, sizeof(kernel));
     } while (sent < 0 && errno == EINTR);
     if (sent < 0 || (size_t)sent != request->nlmsg_len) return -1;
     bool dump = (request->nlmsg_flags & NLM_F_DUMP) == NLM_F_DUMP;
     static unsigned char buffer[RTNL_RECEIVE_BUFFER] __attribute__((aligned(8)));
     for (;;) {
-        ssize_t received;
-        do {
-            received = recv(fd, buffer, sizeof(buffer), 0);
-        } while (received < 0 && errno == EINTR);
+        if (sock.deadline_ms && !rtnl_remaining_ms(sock)) return -1;
+        ssize_t received = asteriskd_netlink_receive(sock.fd, buffer, sizeof(buffer), flags);
+        if (received < 0 && errno == EINTR) continue;
+        if (received < 0 && sock.deadline_ms && errno == EAGAIN) {
+            int remaining = rtnl_remaining_ms(sock);
+            struct pollfd waiter = {.fd = sock.fd, .events = POLLIN};
+            if (!remaining) return -1;
+            int ready = poll(&waiter, 1, remaining);
+            if (ready > 0 || (ready < 0 && errno == EINTR)) continue;
+            return -1;
+        }
         if (received <= 0) return -1;
         size_t remaining = (size_t)received;
         for (struct nlmsghdr *message = (struct nlmsghdr *)buffer;
                 NLMSG_OK(message, remaining); message = NLMSG_NEXT(message, remaining)) {
             if (message->nlmsg_seq != request->nlmsg_seq) continue;
-            if ((message->nlmsg_flags & NLM_F_DUMP_INTR) != 0U) return -1;
-            if (message->nlmsg_type == NLMSG_DONE) return 0;
-            if (message->nlmsg_type == NLMSG_ERROR) {
+            if (dump) {
+                int status = asteriskd_netlink_dump_status(message);
+                if (status) return status > 0 ? 0 : -1;
+                if (message->nlmsg_type == NLMSG_ERROR) continue; // ACK, still waiting for DONE.
+            } else if (message->nlmsg_type == NLMSG_ERROR) {
                 if (message->nlmsg_len < NLMSG_LENGTH(sizeof(struct nlmsgerr))) return -1;
                 const struct nlmsgerr *error = NLMSG_DATA(message);
-                if (error->error == 0) return dump ? -1 : 0;
-                return error->error < 0 ? -error->error : -1;
+                if (error->error == 0) return 0;
+                return error->error < 0 && error->error >= -4095 ? -error->error : -1;
+            } else if (message->nlmsg_type == NLMSG_DONE || message->nlmsg_type == NLMSG_OVERRUN) {
+                return -1;
             }
             if (callback != NULL && callback(message, context) != 0) return -1;
         }
@@ -154,10 +166,8 @@ static int rtnl_transact(int fd, struct nlmsghdr *request,
     }
 }
 
-typedef void (*rtnl_dump_reset)(void *);
-
 /* An interrupted dump is restarted after the caller discards its partial result. */
-static int rtnl_dump(int fd, uint16_t type, int family,
+int rtnl_dump(struct rtnl_socket sock, uint16_t type, int family,
     rtnl_message_callback callback, rtnl_dump_reset reset, void *context) {
     for (int attempt = 0; attempt < RTNL_DUMP_ATTEMPTS; ++attempt) {
         if (attempt != 0) reset(context);
@@ -167,7 +177,7 @@ static int rtnl_dump(int fd, uint16_t type, int family,
         request.header.nlmsg_type = type;
         request.header.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
         request.body.route.rtm_family = (unsigned char)family;
-        int result = rtnl_transact(fd, &request.header, callback, context);
+        int result = rtnl_transact(sock, &request.header, callback, context);
         if (result >= 0) return result;
     }
     return -1;
@@ -224,9 +234,8 @@ static int rtnl_render_rule(const struct nlmsghdr *message, void *opaque) {
     uint32_t mark = 0U;
     uint32_t mask = 0xffffffffU;
     const void *source = NULL;
-    char extra[192U];
-    size_t extra_length = 0U;
-    extra[0] = '\0';
+    struct { const char *name; uint16_t type; } extra[16];
+    size_t extra_count = 0U;
     int length = (int)(message->nlmsg_len - NLMSG_LENGTH(sizeof(*header)));
     for (const struct rtattr *attribute = (const struct rtattr *)((const unsigned char *)header +
                 NLMSG_ALIGN(sizeof(*header)));
@@ -268,12 +277,15 @@ static int rtnl_render_rule(const struct nlmsghdr *message, void *opaque) {
             case FRA_DST: name = "to"; break;
             default: name = "attr"; break;
         }
-        if (name != NULL && extra_length + 24U < sizeof(extra)) {
-            int written = snprintf(extra + extra_length, sizeof(extra) - extra_length,
-                "%s%s%u", extra_length == 0U ? "x-" : ",", name, attribute->rta_type);
-            if (written > 0) extra_length += (size_t)written;
+        if (name && extra_count < sizeof(extra) / sizeof(extra[0])) {
+            extra[extra_count].name = name;
+            extra[extra_count++].type = attribute->rta_type;
         }
     }
+    // The dedicated UID reconciler reads these directly. Avoid rendering
+    // potentially thousands of entries for unrelated proxy mark snapshots.
+    if (header->family == AF_INET6 && priority == ASTERISKD_IPV6_FALLBACK_PRIORITY &&
+        table == ASTERISKD_IPV6_FALLBACK_TABLE) return 0;
     rtnl_printf(output, "%" PRIu32 ":\t", priority);
     if ((header->flags & FIB_RULE_INVERT) != 0U) rtnl_printf(output, "not ");
     rtnl_printf(output, "from ");
@@ -283,13 +295,14 @@ static int rtnl_render_rule(const struct nlmsghdr *message, void *opaque) {
         rtnl_printf(output, "all");
     }
     if (header->tos != 0U || header->dst_len != 0U) {
-        rtnl_printf(output, " %s", extra_length == 0U ? "x-selector" : "x-selector,");
+        rtnl_printf(output, " %s", extra_count == 0U ? "x-selector" : "x-selector,");
     }
     if (has_mark) {
         if (mask != 0xffffffffU) rtnl_printf(output, " fwmark 0x%" PRIx32 "/0x%" PRIx32, mark, mask);
         else rtnl_printf(output, " fwmark 0x%" PRIx32, mark);
     }
-    if (extra_length != 0U) rtnl_printf(output, " %s", extra);
+    for (size_t i = 0U; i < extra_count; ++i)
+        rtnl_printf(output, "%s%s%u", i ? "," : " x-", extra[i].name, extra[i].type);
     char table_text[16U];
     switch (header->action) {
         case FR_ACT_TO_TBL:
@@ -339,22 +352,7 @@ static const char *rtnl_route_type_prefix(unsigned char type) {
 }
 
 /* Parsed attributes of one route dump entry. */
-struct rtnl_route_entry {
-    const struct rtmsg *header;
-    uint32_t table;
-    const unsigned char *destination;
-    const unsigned char *gateway;
-    const unsigned char *preferred_source;
-    bool has_oif;
-    uint32_t oif;
-    bool has_priority;
-    uint32_t priority;
-    bool has_preference;
-    unsigned char preference;
-    bool unknown;
-};
-
-static int rtnl_route_parse(const struct nlmsghdr *message, struct rtnl_route_entry *entry) {
+int rtnl_route_parse(const struct nlmsghdr *message, struct rtnl_route_entry *entry) {
     memset(entry, 0, sizeof(*entry));
     if (message->nlmsg_len < NLMSG_LENGTH(sizeof(struct rtmsg))) return -1;
     const struct rtmsg *header = NLMSG_DATA(message);
@@ -534,7 +532,7 @@ static int rtnl_parse_mark(const char *text, uint32_t *mark, uint32_t *mask) {
 }
 
 /* rule add|del priority P [not from all] fwmark M/K table T */
-static int rtnl_rule_change(int fd, int family, bool add,
+static int rtnl_rule_change(struct rtnl_socket sock, int family, bool add,
     const char *const *arguments, size_t count) {
     size_t index = 0U;
     uint32_t priority = 0U;
@@ -567,11 +565,11 @@ static int rtnl_rule_change(int fd, int family, bool add,
         rtnl_attribute_u32(&request, FRA_FWMARK, mark) != 0 ||
         rtnl_attribute_u32(&request, FRA_FWMASK, mask) != 0 ||
         rtnl_attribute_u32(&request, FRA_TABLE, table) != 0) return -1;
-    return rtnl_transact(fd, &request.header, NULL, NULL);
+    return rtnl_transact(sock, &request.header, NULL, NULL);
 }
 
 /* route add|del [local] DEST dev IF table T [src ADDRESS] */
-static int rtnl_route_change(int fd, int family, bool add,
+static int rtnl_route_change(struct rtnl_socket sock, int family, bool add,
     const char *const *arguments, size_t count) {
     size_t index = 0U;
     bool local = false;
@@ -622,7 +620,7 @@ static int rtnl_route_change(int fd, int family, bool add,
         rtnl_attribute_u32(&request, RTA_TABLE, table) != 0 ||
         (has_source && rtnl_attribute_add(&request, RTA_PREFSRC,
             source, rtnl_address_bytes(family)) != 0)) return -1;
-    return rtnl_transact(fd, &request.header, NULL, NULL);
+    return rtnl_transact(sock, &request.header, NULL, NULL);
 }
 
 /* Collects the routes of one table so they can be deleted after the dump. */
@@ -660,9 +658,9 @@ static void rtnl_flush_reset(void *opaque) {
     ((struct rtnl_flush_context *)opaque)->length = 0U;
 }
 
-static int rtnl_route_flush(int fd, int family, uint32_t table) {
+static int rtnl_route_flush(struct rtnl_socket sock, int family, uint32_t table) {
     struct rtnl_flush_context context = {.family = family, .table = table};
-    int result = rtnl_dump(fd, RTM_GETROUTE, family, rtnl_collect_route,
+    int result = rtnl_dump(sock, RTM_GETROUTE, family, rtnl_collect_route,
         rtnl_flush_reset, &context);
     size_t offset = 0U;
     while (result == 0 && offset < context.length) {
@@ -670,7 +668,7 @@ static int rtnl_route_flush(int fd, int family, uint32_t table) {
         offset += NLMSG_ALIGN(message->nlmsg_len);
         message->nlmsg_type = RTM_DELROUTE;
         message->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
-        result = rtnl_transact(fd, message, NULL, NULL);
+        result = rtnl_transact(sock, message, NULL, NULL);
         if (result == ESRCH) result = 0;
     }
     free(context.messages);
@@ -698,8 +696,8 @@ int asteriskd_supervisor_rtnl_ip(struct asteriskd_system_supervisor *system,
     system->action_stdout_length = 0U;
     system->action_stdout_overflow = false;
     system->action_stderr_length = 0U;
-    int fd = rtnl_open();
-    if (fd < 0) return -1;
+    struct rtnl_socket sock = rtnl_open(0);
+    if (sock.fd < 0) return -1;
     const char *object = arguments[0];
     const char *verb = arguments[1];
     int result = -1;
@@ -707,14 +705,14 @@ int asteriskd_supervisor_rtnl_ip(struct asteriskd_system_supervisor *system,
     if (strcmp(object, "rule") == 0 && strcmp(verb, "show") == 0 && argument_count == 2U) {
         struct rtnl_rule_context context = {.output = output_pointer, .family = address_family};
         if (output_pointer != NULL) {
-            result = rtnl_dump(fd, RTM_GETRULE, address_family, rtnl_render_rule,
+            result = rtnl_dump(sock, RTM_GETRULE, address_family, rtnl_render_rule,
                 rtnl_rule_reset, &context);
         } else {
             result = 0;
         }
     } else if (strcmp(object, "rule") == 0 &&
         (strcmp(verb, "add") == 0 || strcmp(verb, "del") == 0)) {
-        result = rtnl_rule_change(fd, address_family, strcmp(verb, "add") == 0,
+        result = rtnl_rule_change(sock, address_family, strcmp(verb, "add") == 0,
             arguments + 2U, argument_count - 2U);
     } else if (strcmp(object, "route") == 0 && strcmp(verb, "show") == 0 &&
         (argument_count == 4U || argument_count == 5U) &&
@@ -731,21 +729,21 @@ int asteriskd_supervisor_rtnl_ip(struct asteriskd_system_supervisor *system,
         if (argument_count == 5U &&
             rtnl_parse_destination(address_family, arguments[4], &filter.destination) != 0) goto done;
         result = output_pointer == NULL ? 0 :
-            rtnl_dump(fd, RTM_GETROUTE, address_family, rtnl_render_route,
+            rtnl_dump(sock, RTM_GETROUTE, address_family, rtnl_render_route,
                 rtnl_route_reset, &filter);
     } else if (strcmp(object, "route") == 0 &&
         (strcmp(verb, "add") == 0 || strcmp(verb, "del") == 0)) {
-        result = rtnl_route_change(fd, address_family, strcmp(verb, "add") == 0,
+        result = rtnl_route_change(sock, address_family, strcmp(verb, "add") == 0,
             arguments + 2U, argument_count - 2U);
     } else if (strcmp(object, "route") == 0 && strcmp(verb, "flush") == 0 &&
         argument_count == 4U && strcmp(arguments[2], "table") == 0) {
         uint32_t table = 0U;
         if (rtnl_parse_u32(arguments[3], 10, &table) == 0 && table != 0U) {
-            result = rtnl_route_flush(fd, address_family, table);
+            result = rtnl_route_flush(sock, address_family, table);
         }
     }
 done:
-    (void)close(fd);
+    (void)close(sock.fd);
     if (result < 0) return -1;
     if (capture) {
         system->action_stdout_length = output.length;
@@ -768,11 +766,11 @@ int asteriskd_supervisor_rtnl_route_render(struct asteriskd_system_supervisor *s
         .output = &output, .family = address_family,
         .tables = tables, .table_count = table_count,
     };
-    int fd = rtnl_open();
-    if (fd < 0) return -1;
-    int result = rtnl_dump(fd, RTM_GETROUTE, address_family, rtnl_render_route,
+    struct rtnl_socket sock = rtnl_open(0);
+    if (sock.fd < 0) return -1;
+    int result = rtnl_dump(sock, RTM_GETROUTE, address_family, rtnl_render_route,
         rtnl_route_reset, &filter);
-    (void)close(fd);
+    (void)close(sock.fd);
     system->action_stdout_length = output.length;
     system->action_stdout_overflow = output.overflow;
     return result == 0 && !output.overflow ? 0 : -1;
@@ -827,8 +825,8 @@ int asteriskd_supervisor_rtnl_tether_offload(struct asteriskd_system_supervisor 
         .interface_index = interface_index,
         .info = TC_H_MAKE(priority << 16U, htons(ETH_P_IPV6)),
     };
-    int fd = rtnl_open();
-    if (fd < 0) return -1;
+    struct rtnl_socket sock = rtnl_open(0);
+    if (sock.fd < 0) return -1;
     int result = -1;
     for (int attempt = 0; attempt < RTNL_DUMP_ATTEMPTS && result < 0; ++attempt) {
         rtnl_offload_reset(&filter);
@@ -841,7 +839,7 @@ int asteriskd_supervisor_rtnl_tether_offload(struct asteriskd_system_supervisor 
         request.body.filter.tcm_ifindex = (int)interface_index;
         request.body.filter.tcm_parent = ASTERISKD_TC_PARENT_CLSACT_INGRESS;
         request.body.filter.tcm_info = filter.info;
-        result = rtnl_transact(fd, &request.header, rtnl_match_offload_filter, &filter);
+        result = rtnl_transact(sock, &request.header, rtnl_match_offload_filter, &filter);
     }
     if (result == 0 && filter.present && remove) {
         struct rtnl_request request;
@@ -853,9 +851,9 @@ int asteriskd_supervisor_rtnl_tether_offload(struct asteriskd_system_supervisor 
         request.body.filter.tcm_ifindex = (int)interface_index;
         request.body.filter.tcm_parent = ASTERISKD_TC_PARENT_CLSACT_INGRESS;
         request.body.filter.tcm_info = filter.info;
-        result = rtnl_transact(fd, &request.header, NULL, NULL);
+        result = rtnl_transact(sock, &request.header, NULL, NULL);
     }
-    (void)close(fd);
+    (void)close(sock.fd);
     if (result > 0) rtnl_record_error(system, result);
     *present = filter.present;
     return result == 0 ? 0 : -1;

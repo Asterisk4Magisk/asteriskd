@@ -63,41 +63,6 @@ static void writer_cidr_array(struct asteriskd_text_writer *writer, const char v
     asteriskd_text_writer_literal(writer, "]");
 }
 
-static int render_policy_uids(struct asteriskd_text_writer *writer, const struct asteriskd_config *config) {
-    size_t capacity = config->uid_count + (config->app_policy_mode == ASTERISKD_APP_POLICY_WHITELIST ? 2U : 0U);
-    uint32_t *uids = capacity == 0U ? NULL : malloc(capacity * sizeof(*uids));
-    if (capacity != 0U && uids == NULL) return ASTERISKD_CONFIG_NO_MEMORY;
-    if (config->uid_count != 0U) memcpy(uids, config->uids, config->uid_count * sizeof(*uids));
-    size_t count = config->uid_count;
-    if (config->app_policy_mode == ASTERISKD_APP_POLICY_WHITELIST) {
-        uids[count++] = 0U;
-        uids[count++] = 1052U;
-    }
-    if (count > 1U) qsort(uids, count, sizeof(*uids), asteriskd_compare_u32);
-    asteriskd_text_writer_literal(writer, "[");
-    bool first = true;
-    uint32_t previous = 0U;
-    for (size_t index = 0U; index < count; ++index) {
-        if (index != 0U && uids[index] == previous) continue;
-        if (!first) asteriskd_text_writer_literal(writer, ",");
-        asteriskd_text_writer_format(writer, "%u", uids[index]);
-        previous = uids[index];
-        first = false;
-    }
-    asteriskd_text_writer_literal(writer, "]");
-    free(uids);
-    return writer->result;
-}
-
-static void writer_uid_array(struct asteriskd_text_writer *writer, const uint32_t *values, size_t count) {
-    asteriskd_text_writer_literal(writer, "[");
-    for (size_t index = 0U; index < count; ++index) {
-        if (index != 0U) asteriskd_text_writer_literal(writer, ",");
-        asteriskd_text_writer_format(writer, "%u", values[index]);
-    }
-    asteriskd_text_writer_literal(writer, "]");
-}
-
 static int render_direct_family(const char values[][ASTERISKD_MAX_CIDR], size_t count, struct asteriskd_anonymous_document *document) {
     struct asteriskd_text_writer writer = {0};
     for (size_t index = 0U; index < count; ++index) {
@@ -107,19 +72,9 @@ static int render_direct_family(const char values[][ASTERISKD_MAX_CIDR], size_t 
     return asteriskd_text_writer_take(&writer, document);
 }
 
-static unsigned policy_mode(enum asteriskd_app_policy_mode mode) {
-    switch (mode) {
-        case ASTERISKD_APP_POLICY_BLACKLIST: return 0U;
-        case ASTERISKD_APP_POLICY_WHITELIST: return 1U;
-        case ASTERISKD_APP_POLICY_GLOBAL: return 2U;
-    }
-    return 3U;
-}
-
 static int render_bpf(const struct asteriskd_config *config, int direct_ipv4_fd, int direct_ipv6_fd, struct asteriskd_helper_documents *documents) {
     const struct asteriskd_bpf_helper_config *bpf = &config->helper.value.bpf;
     const char *pin_namespace = asteriskd_owned_resource_catalog()->b2s_root;
-    if (policy_mode(config->app_policy_mode) > 2U) return ASTERISKD_CONFIG_INVALID;
     bool direct = config->direct_cidrs != NULL;
     if (direct && (direct_ipv4_fd < 0 || direct_ipv6_fd < 0 || direct_ipv4_fd == direct_ipv6_fd)) return ASTERISKD_CONFIG_INVALID;
     if (direct) {
@@ -164,10 +119,8 @@ static int render_bpf(const struct asteriskd_config *config, int direct_ipv4_fd,
     writer_cidr_array(&writer, config->proxy_private_cidrs, config->proxy_private_cidr_count, true);
     asteriskd_text_writer_literal(&writer, ",\"bypassPrivateCidrsV6\":");
     writer_cidr_array(&writer, config->bypass_private_cidrs, config->bypass_private_cidr_count, true);
-    asteriskd_text_writer_format(&writer, ",\"policy\":{\"mode\":%u,\"uids\":", policy_mode(config->app_policy_mode));
-    int result = render_policy_uids(&writer, config);
-    asteriskd_text_writer_literal(&writer, ",\"bypassUids\":");
-    writer_uid_array(&writer, config->bypass_uids, config->bypass_uid_count);
+    asteriskd_text_writer_literal(&writer, ",\"policy\":{");
+    int result = asteriskd_text_writer_policy(&writer, config);
     asteriskd_text_writer_format(&writer, ",\"bypassDirectCidrs\":%s,\"directCidrPathV4\":", direct ? "true" : "false");
     char path[64];
     if (direct) (void)snprintf(path, sizeof(path), "/proc/self/fd/%d", direct_ipv4_fd); else path[0] = '\0';

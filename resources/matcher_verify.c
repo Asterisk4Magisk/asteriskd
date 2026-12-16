@@ -1,4 +1,5 @@
 #include "asteriskd.h"
+#include "core/policy.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -69,27 +70,14 @@ static int build_expected_keys(
         unsigned char *result = capacity == 0U ? NULL : calloc(capacity, MATCHER_KEY_STRIDE);
         if (capacity != 0U && result == NULL) return ASTERISKD_CONFIG_NO_MEMORY;
         size_t length = 0U;
-        for (size_t index = 0U; index < config->uid_count; ++index) {
-            memcpy(result + length++ * MATCHER_KEY_STRIDE, &config->uids[index], sizeof(uint32_t));
-        }
-        if (extra != 0U) {
-            uint32_t root_uid = 0U;
-            uint32_t dns_uid = 1052U;
-            memcpy(result + length++ * MATCHER_KEY_STRIDE, &root_uid, sizeof(root_uid));
-            memcpy(result + length++ * MATCHER_KEY_STRIDE, &dns_uid, sizeof(dns_uid));
-        }
+        struct asteriskd_uid_cursor cursor = {0};
+        uint32_t uid;
+        while (asteriskd_uid_next(config, &cursor, &uid))
+            memcpy(result + length++ * MATCHER_KEY_STRIDE, &uid, sizeof(uid));
+        // Map verification searches serialized keys in byte order.
         if (length > 1U) qsort(result, length, MATCHER_KEY_STRIDE, key_compare);
-        size_t unique = 0U;
-        for (size_t index = 0U; index < length; ++index) {
-            if (unique == 0U || memcmp(result + index * MATCHER_KEY_STRIDE,
-                result + (unique - 1U) * MATCHER_KEY_STRIDE, MATCHER_KEY_STRIDE) != 0) {
-                if (unique != index) memcpy(result + unique * MATCHER_KEY_STRIDE,
-                    result + index * MATCHER_KEY_STRIDE, MATCHER_KEY_STRIDE);
-                ++unique;
-            }
-        }
         *keys = result;
-        *count = unique;
+        *count = length;
         *key_size = 4U;
         *value_size = 4U;
         return 0;

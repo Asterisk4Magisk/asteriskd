@@ -106,9 +106,7 @@ static int add_normal_route(
 
 int asteriskd_tproxy_rule_transaction_plan_build(
     const struct asteriskd_config *config,
-    bool has_global_ipv6_address,
     struct asteriskd_rule_transaction_plan *plan) {
-    (void)has_global_ipv6_address;
     if (config == NULL || plan == NULL || config->mode != ASTERISKD_MODE_TPROXY) {
         return ASTERISKD_CONFIG_INVALID;
     }

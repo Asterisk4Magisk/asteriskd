@@ -51,16 +51,9 @@ uint64_t asteriskd_dns_monotime(void) {
 #endif
     return 0;
 }
-static size_t uid_array(unsigned char *out, const uint32_t *uids, size_t count) {
-    uint32_t *sorted = malloc((count ? count : 1) * sizeof(*sorted));
-    if (!sorted) return SIZE_MAX;
-    if (count) memcpy(sorted, uids, count * sizeof(*uids));
-    qsort(sorted, count, sizeof(*sorted), asteriskd_compare_u32);
-    size_t written = 0;
-    for (size_t i = 0; i < count; ++i)
-        if (i == 0 || sorted[i] != sorted[i - 1]) dns_write_le(out + 4 * written++, sorted[i], 4);
-    free(sorted);
-    return written;
+// The resolver protocol uses the original sorted lists, without implicit UIDs.
+static void uid_array(unsigned char *out, const uint32_t *uids, size_t count) {
+    for (size_t i = 0; i < count; ++i) dns_write_le(out + 4 * i, uids[i], 4);
 }
 int asteriskd_dns_command(struct asteriskd_dns_client *client, uint16_t opcode,
     const struct asteriskd_config *config, uint64_t now) {
@@ -70,7 +63,8 @@ int asteriskd_dns_command(struct asteriskd_dns_client *client, uint16_t opcode,
     size_t capacity = ASTERISKD_DNS_HEADER_SIZE +
         ((opcode == ASTERISKD_DNS_OP_ACTIVATE || opcode == ASTERISKD_DNS_OP_CHECK) ? 8 : 0);
     if (opcode == ASTERISKD_DNS_OP_PREPARE) {
-        if (!config || config->uid_count > 8192 || config->bypass_uid_count > 8192) return -1;
+        if (!config || config->uid_count > ASTERISKD_MAX_UIDS ||
+            config->bypass_uid_count > ASTERISKD_MAX_UIDS) return -1;
         capacity += 48 + 4 * (config->uid_count + config->bypass_uid_count);
     }
     free(client->tx);
@@ -100,11 +94,9 @@ int asteriskd_dns_command(struct asteriskd_dns_client *client, uint16_t opcode,
         dns_write_le(payload + 16, ASTERISKD_DNS_MARK_MASK, 4);
         dns_write_le(payload + 20, ASTERISKD_DNS_PROXY_DECISION, 4);
         dns_write_le(payload + 24, ASTERISKD_DNS_DIRECT_MARK, 4);
-        size_t listed_count = uid_array(payload + 48, config->uids, config->uid_count);
-        if (listed_count == SIZE_MAX) return -1;
-        size_t bypass_count = uid_array(
-            payload + 48 + 4 * listed_count, config->bypass_uids, config->bypass_uid_count);
-        if (bypass_count == SIZE_MAX) return -1;
+        size_t listed_count = config->uid_count, bypass_count = config->bypass_uid_count;
+        uid_array(payload + 48, config->uids, listed_count);
+        uid_array(payload + 48 + 4 * listed_count, config->bypass_uids, bypass_count);
         dns_write_le(payload + 28, listed_count, 4);
         dns_write_le(payload + 32, bypass_count, 4);
         dns_write_le(payload + 36, 0, 4);

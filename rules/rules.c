@@ -6,6 +6,10 @@
 #include <errno.h>
 #include <string.h>
 
+_Static_assert((ASTERISKD_DNS_PROXY_ROUTE_MARK & ASTERISKD_MARK_MASK) == ASTERISKD_PRIMARY_MARK &&
+    (ASTERISKD_DNS_DIRECT_MARK & ASTERISKD_MARK_MASK) != ASTERISKD_PRIMARY_MARK,
+    "one proxy policy rule must cover normal and intercepted DNS traffic");
+
 static struct asteriskd_private_chain_group *transaction_add_private_group(
     struct asteriskd_rule_transaction_plan *plan,
     enum asteriskd_ip_family family,
@@ -133,7 +137,7 @@ static bool stats_guard_is_last_output_head_hook(
 }
 
 int asteriskd_rule_transaction_plan_build(const struct asteriskd_config *config,
-    bool has_global_ipv6_address, struct asteriskd_rule_transaction_plan *plan) {
+    struct asteriskd_rule_transaction_plan *plan) {
     if (plan != NULL) memset(plan, 0, sizeof(*plan));
     if (config == NULL || plan == NULL) return ASTERISKD_CONFIG_INVALID;
     if (asteriskd_mode_core_managed(config->mode)) {
@@ -151,34 +155,13 @@ int asteriskd_rule_transaction_plan_build(const struct asteriskd_config *config,
     }
     int result = 0;
     if (config->mode == ASTERISKD_MODE_TPROXY) {
-        result =
-            asteriskd_tproxy_rule_transaction_plan_build(config, has_global_ipv6_address, plan);
+        result = asteriskd_tproxy_rule_transaction_plan_build(config, plan);
     } else if (config->mode == ASTERISKD_MODE_TUN2SOCKS) {
         result = asteriskd_tun_rule_transaction_plan_build(config, plan);
     } else if (config->mode != ASTERISKD_MODE_BPF2SOCKS) {
         result = ASTERISKD_CONFIG_INVALID;
     }
     if (result != 0) return result;
-    // Explicit Android network selections have priority 13000. Only an
-    // intercepted DNS packet, classified in OUTPUT after forced bypasses, may
-    // override that route; ordinary traffic retains the existing priority.
-    if ((config->mode == ASTERISKD_MODE_TPROXY || config->mode == ASTERISKD_MODE_TUN2SOCKS) &&
-        (config->dns_enhancement || config->enable_local_dns)) {
-        size_t original_count = plan->route_count;
-        for (size_t i = 0; i < original_count; i++)
-            if (plan->routes[i].kind == ASTERISKD_ROUTE_EFFECT_IP_RULE) {
-                if (plan->route_count >= ASTERISKD_RULE_TRANSACTION_MAX_ROUTES)
-                    return ASTERISKD_CONFIG_INVALID;
-                struct asteriskd_route_effect *rule = &plan->routes[plan->route_count++];
-                *rule = plan->routes[i];
-                rule->priority = ASTERISKD_DNS_ROUTE_RULE_PRIORITY;
-                rule->mark = ASTERISKD_DNS_PROXY_ROUTE_MARK;
-                rule->mark_mask = ASTERISKD_DNS_MARK_MASK;
-                rule->ip_rule_id = config->mode == ASTERISKD_MODE_TPROXY
-                    ? ASTERISKD_IP_RULE_DNS_TPROXY
-                    : ASTERISKD_IP_RULE_DNS_TUNNEL;
-            }
-    }
     if (config->mode == ASTERISKD_MODE_BPF2SOCKS &&
         (config->enable_ipv6 || config->enable_local_dns)) {
         if (plan->route_count >= ASTERISKD_RULE_TRANSACTION_MAX_ROUTES) {

@@ -248,40 +248,59 @@ size_t asteriskd_xtables_fake_dns_arguments(
     return 10U;
 }
 
+int asteriskd_xtables_cursor_init(struct asteriskd_xtables_cursor *cursor,
+    const char *bytes, size_t length, const char *chain) {
+    if (!cursor || !bytes || !length || !chain || bytes[length - 1U] != '\n' ||
+        memchr(bytes, '\0', length)) return -1;
+    size_t size = strnlen(chain, ASTERISKD_MAX_CHAIN_NAME);
+    if (!size || size >= ASTERISKD_MAX_CHAIN_NAME) return -1;
+    *cursor = (struct asteriskd_xtables_cursor){
+        .bytes = bytes, .remaining = length, .chain = chain, .chain_length = size,
+    };
+    return 0;
+}
+
+// One forward scan per chain, including empty chains and interleaved listings.
+int asteriskd_xtables_cursor_next(struct asteriskd_xtables_cursor *cursor,
+    const char **rule, size_t *length) {
+    size_t prefix = 3U + cursor->chain_length;
+    while (cursor->remaining) {
+        const char *line = cursor->bytes;
+        const char *newline = memchr(line, '\n', cursor->remaining);
+        if (!newline) return -1;
+        size_t size = (size_t)(newline - line);
+        cursor->bytes = newline + 1;
+        cursor->remaining -= size + 1U;
+        if (size && line[size - 1U] == '\r') --size;
+        if (!size) return -1;
+        if (size < prefix || memcmp(line + 3U, cursor->chain, cursor->chain_length)) continue;
+        if (size == prefix && !memcmp(line, "-N ", 3U)) ++cursor->declarations;
+        if (memcmp(line, "-A ", 3U) || (size > prefix && line[prefix] != ' ')) continue;
+        if (size <= prefix + 1U) return -1;
+        ++cursor->rules;
+        *rule = line + prefix + 1U;
+        *length = size - prefix - 1U;
+        return 1;
+    }
+    cursor->exhausted = true;
+    return 0;
+}
+
 int asteriskd_xtables_private_chain_counts(
     const char *bytes, size_t length, const char *chain,
     size_t *declaration_count, size_t *rule_count) {
-    if (bytes == NULL || length == 0U || chain == NULL ||
-        declaration_count == NULL || rule_count == NULL ||
-        memchr(bytes, '\0', length) != NULL) return -1;
-    size_t chain_length = strnlen(chain, ASTERISKD_MAX_CHAIN_NAME);
-    if (chain_length == 0U || chain_length >= ASTERISKD_MAX_CHAIN_NAME ||
-        bytes[length - 1U] != '\n') return -1;
-
-    *declaration_count = 0U;
-    *rule_count = 0U;
-    size_t offset = 0U;
-    while (offset < length) {
-        const char *line = bytes + offset;
-        const char *newline = memchr(line, '\n', length - offset);
-        if (newline == NULL) return -1;
-        size_t line_length = (size_t)(newline - line);
-        if (line_length != 0U && line[line_length - 1U] == '\r') --line_length;
-        if (line_length == 0U) return -1;
-
-        if (line_length == chain_length + 3U &&
-            memcmp(line, "-N ", 3U) == 0 &&
-            memcmp(line + 3U, chain, chain_length) == 0) {
-            ++*declaration_count;
-        } else if (line_length > chain_length + 4U &&
-            memcmp(line, "-A ", 3U) == 0 &&
-            memcmp(line + 3U, chain, chain_length) == 0 &&
-            line[chain_length + 3U] == ' ') {
-            ++*rule_count;
-        }
-        offset = (size_t)(newline - bytes) + 1U;
-    }
-    return 0;
+    struct asteriskd_xtables_cursor cursor;
+    if (!declaration_count || !rule_count ||
+        asteriskd_xtables_cursor_init(&cursor, bytes, length, chain)) return -1;
+    const char *rule;
+    size_t size;
+    int result;
+    do {
+        result = asteriskd_xtables_cursor_next(&cursor, &rule, &size);
+    } while (result > 0);
+    *declaration_count = cursor.declarations;
+    *rule_count = cursor.rules;
+    return result;
 }
 
 /*
@@ -353,15 +372,6 @@ malformed:
     return -1;
 }
 
-bool asteriskd_xtables_private_chain_shape_valid(
-    const char *bytes, size_t length, const char *chain, size_t expected_rule_count) {
-    size_t declarations = 0U;
-    size_t rules = 0U;
-    return asteriskd_xtables_private_chain_counts(
-        bytes, length, chain, &declarations, &rules) == 0 &&
-        declarations == 1U && rules == expected_rule_count;
-}
-
 size_t asteriskd_xtables_hook_arguments(
     const struct asteriskd_traffic_hook *hook, const char **arguments) {
     if (hook == NULL || arguments == NULL) return 0U;
@@ -391,55 +401,55 @@ size_t asteriskd_xtables_hook_arguments(
     return count;
 }
 
+static bool xtables_rule_matches(const char *rule, size_t length,
+    const char *const *arguments, size_t count) {
+    for (size_t i = 0U; i < count; ++i) {
+        if (i) {
+            if (!length || *rule++ != ' ') return false;
+            --length;
+        }
+        const char *token = arguments[i];
+        size_t size = token ? strnlen(token, ASTERISKD_MAX_CHILD_ARG) : 0U;
+        if (!size || size >= ASTERISKD_MAX_CHILD_ARG || size > length ||
+            memcmp(rule, token, size) || strpbrk(token, " \t\r\n")) return false;
+        rule += size;
+        length -= size;
+    }
+    return !length;
+}
+
+bool asteriskd_xtables_cursor_expect(struct asteriskd_xtables_cursor *cursor,
+    const char *const *arguments, size_t count) {
+    const char *rule;
+    size_t length;
+    return arguments && asteriskd_xtables_cursor_next(cursor, &rule, &length) == 1 &&
+        xtables_rule_matches(rule, length, arguments, count);
+}
+
+bool asteriskd_xtables_cursor_complete(struct asteriskd_xtables_cursor *cursor) {
+    const char *rule;
+    size_t length;
+    return asteriskd_xtables_cursor_next(cursor, &rule, &length) == 0 && cursor->declarations == 1U;
+}
+
 int asteriskd_xtables_rule_output_locate(
     const char *bytes, size_t length, const char *chain,
     const char *const *arguments, size_t argument_count,
     size_t *matches, size_t *position) {
-    if (bytes == NULL || length == 0U || chain == NULL || matches == NULL ||
-        position == NULL ||
-        (argument_count != 0U && arguments == NULL) ||
-        memchr(bytes, '\0', length) != NULL || bytes[length - 1U] != '\n') return -1;
-    size_t chain_length = strnlen(chain, ASTERISKD_MAX_CHAIN_NAME);
-    if (chain_length == 0U || chain_length >= ASTERISKD_MAX_CHAIN_NAME) return -1;
-
-    char expected[ASTERISKD_MAX_CHILD_ARG * 9U];
-    int prefix = snprintf(expected, sizeof(expected), "-A %s", chain);
-    if (prefix <= 0 || (size_t)prefix >= sizeof(expected)) return -1;
-    size_t expected_length = (size_t)prefix;
-    for (size_t index = 0U; index < argument_count; ++index) {
-        const char *argument = arguments[index];
-        size_t argument_length = argument == NULL ? 0U :
-            strnlen(argument, ASTERISKD_MAX_CHILD_ARG);
-        if (argument_length == 0U || argument_length >= ASTERISKD_MAX_CHILD_ARG ||
-            strpbrk(argument, " \t\r\n") != NULL ||
-            expected_length > sizeof(expected) - argument_length - 2U) return -1;
-        expected[expected_length++] = ' ';
-        memcpy(expected + expected_length, argument, argument_length);
-        expected_length += argument_length;
-        expected[expected_length] = '\0';
-    }
-
-    *matches = 0U;
-    *position = 0U;
-    size_t rule_position = 0U;
-    size_t offset = 0U;
-    while (offset < length) {
-        const char *line = bytes + offset;
-        const char *newline = memchr(line, '\n', length - offset);
-        if (newline == NULL) return -1;
-        size_t line_length = (size_t)(newline - line);
-        if (line_length != 0U && line[line_length - 1U] == '\r') --line_length;
-        bool is_chain_rule = line_length >= (size_t)prefix &&
-            memcmp(line, expected, (size_t)prefix) == 0 &&
-            (line_length == (size_t)prefix || line[(size_t)prefix] == ' ');
-        if (is_chain_rule) ++rule_position;
-        if (line_length == expected_length && memcmp(line, expected, expected_length) == 0) {
+    struct asteriskd_xtables_cursor cursor;
+    if (!matches || !position || (argument_count && !arguments) ||
+        asteriskd_xtables_cursor_init(&cursor, bytes, length, chain)) return -1;
+    *matches = *position = 0U;
+    const char *rule;
+    size_t size;
+    int result;
+    while ((result = asteriskd_xtables_cursor_next(&cursor, &rule, &size)) > 0) {
+        if (xtables_rule_matches(rule, size, arguments, argument_count)) {
             ++*matches;
-            *position = rule_position;
+            *position = cursor.rules;
         }
-        offset = (size_t)(newline - bytes) + 1U;
     }
-    return 0;
+    return result;
 }
 
 void asteriskd_rules_runtime_init(struct asteriskd_rules_runtime *runtime) {
@@ -472,12 +482,11 @@ static bool runtime_has_cleanup(const struct asteriskd_rules_runtime *runtime) {
 int asteriskd_rules_install(
     struct asteriskd_rules_runtime *runtime,
     const struct asteriskd_config *config,
-    bool has_global_ipv6_address,
     const struct asteriskd_rules_backend *backend) {
     if (runtime == NULL || !runtime->initialized || config == NULL || !rules_backend_complete(backend) ||
         runtime->installed || runtime_has_cleanup(runtime)) return ASTERISKD_CONFIG_INVALID;
     struct asteriskd_rule_transaction_plan plan;
-    int result = asteriskd_rule_transaction_plan_build(config, has_global_ipv6_address, &plan);
+    int result = asteriskd_rule_transaction_plan_build(config, &plan);
     if (result != 0) return result;
     runtime->plan = plan;
     if (plan.no_op ||

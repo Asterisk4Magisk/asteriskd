@@ -73,8 +73,10 @@ struct asteriskd_resource_operation;
 #define ASTERISKD_ANONYMOUS_REQUIRED_SEALS (ASTERISKD_ANONYMOUS_SEAL_WRITE | \
     ASTERISKD_ANONYMOUS_SEAL_GROW | ASTERISKD_ANONYMOUS_SEAL_SHRINK | \
     ASTERISKD_ANONYMOUS_SEAL_SEAL)
-#define ASTERISKD_ROUTE_RULE_PRIORITY 14599U
-#define ASTERISKD_DNS_ROUTE_RULE_PRIORITY 12999U
+/* Both normal and DNS proxy marks must precede Android's explicit network rule. */
+#define ASTERISKD_ROUTE_RULE_PRIORITY 12999U
+#define ASTERISKD_IPV6_FALLBACK_PRIORITY 31990U
+#define ASTERISKD_IPV6_FALLBACK_TABLE 28661U
 #define ASTERISKD_TPROXY_TABLE 160U
 #define ASTERISKD_TUN_TABLE 168U
 #define ASTERISKD_RULE_TRANSACTION_MAX_GROUPS 12U
@@ -92,6 +94,7 @@ struct asteriskd_resource_operation;
 #define ASTERISKD_CONFIG_NOT_READY (-3)
 #define ASTERISKD_CONFIG_NO_MEMORY (-4)
 #define ASTERISKD_CONFIG_IO (-5)
+#define ASTERISKD_CONFIG_ADDRESS_LIMIT (-6)
 #define ASTERISKD_LIFECYCLE_START_FAILED (-1)
 #define ASTERISKD_LIFECYCLE_STOP_REQUESTED (-2)
 #define ASTERISKD_LIFECYCLE_PARTIAL_FAILURE (-3)
@@ -505,6 +508,7 @@ struct asteriskd_lifecycle {
 int asteriskd_json_parse(const char *, size_t, struct asteriskd_json_document *, char *, size_t);
 void asteriskd_json_document_destroy(struct asteriskd_json_document *);
 bool asteriskd_interface_selector_valid(const char *);
+bool asteriskd_interface_tracked(const struct asteriskd_config *, const char *);
 bool asteriskd_interface_matches_selector(const char *, const char *);
 bool asteriskd_interface_name_valid(const char *);
 bool asteriskd_interface_base_name(const char *, char [ASTERISKD_MAX_INTERFACE_NAME]);
@@ -584,7 +588,6 @@ void asteriskd_error_vformat(char *error, size_t error_size, const char *format,
 size_t asteriskd_bounded_length(const char *value, size_t capacity);
 /* Copies a nonempty string that fits capacity, including its terminator; -1 otherwise. */
 int asteriskd_copy_string(char *destination, size_t capacity, const char *source);
-int asteriskd_compare_u32(const void *left, const void *right);
 
 /* Document text writer (core/text.c). Failures latch into result. */
 struct asteriskd_text_writer {
@@ -593,6 +596,7 @@ struct asteriskd_text_writer {
     size_t capacity;
     int result;
 };
+int asteriskd_text_writer_policy(struct asteriskd_text_writer *, const struct asteriskd_config *);
 void asteriskd_text_writer_literal(struct asteriskd_text_writer *, const char *);
 void asteriskd_text_writer_format(struct asteriskd_text_writer *, const char *, ...)
     __attribute__((format(printf, 2, 3)));
@@ -1036,8 +1040,6 @@ enum asteriskd_ip_rule_id {
     ASTERISKD_IP_RULE_TPROXY,
     ASTERISKD_IP_RULE_TUNNEL,
     ASTERISKD_IP_RULE_TOKEN,
-    ASTERISKD_IP_RULE_DNS_TPROXY,
-    ASTERISKD_IP_RULE_DNS_TUNNEL,
     ASTERISKD_IP_RULE_COUNT,
 };
 
@@ -1399,9 +1401,9 @@ struct asteriskd_rule_transaction_plan {
 };
 
 int asteriskd_rule_transaction_plan_build(
-    const struct asteriskd_config *, bool, struct asteriskd_rule_transaction_plan *);
+    const struct asteriskd_config *, struct asteriskd_rule_transaction_plan *);
 int asteriskd_tproxy_rule_transaction_plan_build(
-    const struct asteriskd_config *, bool, struct asteriskd_rule_transaction_plan *);
+    const struct asteriskd_config *, struct asteriskd_rule_transaction_plan *);
 int asteriskd_tun_rule_transaction_plan_build(
     const struct asteriskd_config *, struct asteriskd_rule_transaction_plan *);
 
@@ -1446,8 +1448,22 @@ struct asteriskd_rules_runtime {
 };
 
 void asteriskd_rules_runtime_init(struct asteriskd_rules_runtime *);
-bool asteriskd_xtables_private_chain_shape_valid(
-    const char *, size_t, const char *, size_t);
+struct asteriskd_xtables_cursor {
+    const char *bytes;
+    size_t remaining;
+    const char *chain;
+    size_t chain_length;
+    size_t declarations;
+    size_t rules;
+    bool exhausted;
+};
+
+int asteriskd_xtables_cursor_init(struct asteriskd_xtables_cursor *,
+    const char *, size_t, const char *);
+int asteriskd_xtables_cursor_next(struct asteriskd_xtables_cursor *, const char **, size_t *);
+bool asteriskd_xtables_cursor_expect(struct asteriskd_xtables_cursor *,
+    const char *const *, size_t);
+bool asteriskd_xtables_cursor_complete(struct asteriskd_xtables_cursor *);
 size_t asteriskd_xtables_fake_dns_arguments(const char *, const char **);
 int asteriskd_xtables_private_chain_counts(
     const char *, size_t, const char *, size_t *, size_t *);
@@ -1458,7 +1474,7 @@ size_t asteriskd_xtables_hook_arguments(
 int asteriskd_xtables_rule_output_locate(
     const char *, size_t, const char *, const char *const *, size_t, size_t *, size_t *);
 int asteriskd_rules_install(struct asteriskd_rules_runtime *,
-    const struct asteriskd_config *, bool, const struct asteriskd_rules_backend *);
+    const struct asteriskd_config *, const struct asteriskd_rules_backend *);
 int asteriskd_rules_verify(struct asteriskd_rules_runtime *,
     const struct asteriskd_rules_backend *);
 int asteriskd_rules_remove(struct asteriskd_rules_runtime *,
@@ -2327,6 +2343,7 @@ const struct asteriskd_bpf_program_backend *asteriskd_system_bpf_program_backend
 #define ASTERISKD_NETWORK_GROUP_LINK UINT32_C(0x00000001)
 #define ASTERISKD_NETWORK_GROUP_IPV4_ADDRESS UINT32_C(0x00000010)
 #define ASTERISKD_NETWORK_GROUP_IPV6_ADDRESS UINT32_C(0x00000100)
+#define ASTERISKD_NETWORK_GROUP_IPV6_ROUTE UINT32_C(0x00000400)
 #define ASTERISKD_NETWORK_GROUP_IPV6_RULE UINT32_C(0x00040000)
 #define ASTERISKD_NETWORK_RECEIVE_BUFFER_SIZE (1024U * 1024U)
 #define ASTERISKD_NETWORK_SOCKET_RAW UINT32_C(0x1)
@@ -2360,6 +2377,7 @@ struct asteriskd_network_backend {
 /* A netd per-interface routing table, learned from its IPv6 FIB rules. */
 struct asteriskd_netd_network {
     uint32_t table;
+    uint32_t net_id;
     char interface_name[ASTERISKD_MAX_INTERFACE_NAME];
     uint16_t output_rules;
     uint16_t unrestricted_rules;
@@ -2397,6 +2415,10 @@ struct asteriskd_network_runtime {
     struct asteriskd_netd_rule *netd_rules;
     bool netd_network_overflow;
     bool ipv6_guard_resync;
+    bool ipv6_fallback;
+    unsigned ipv6_failures;
+    bool full_reconcile_pending;
+    uint32_t default_table;
     struct asteriskd_network_known_address known_addresses[ASTERISKD_MAX_NETWORK_KNOWN_ADDRESSES];
     size_t known_address_count;
 };
@@ -2511,6 +2533,7 @@ enum asteriskd_event_action {
 
 struct asteriskd_network_event {
     bool is_address;
+    bool fallback_address;
     enum asteriskd_event_action action;
     int family;
     char interface_name[ASTERISKD_MAX_INTERFACE_NAME];

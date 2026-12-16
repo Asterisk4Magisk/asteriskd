@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0
 
 #include "asteriskd.h"
+#include "core/policy.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -150,4 +151,31 @@ int asteriskd_byte_buffer_append(
     if (length != 0U) memcpy(buffer->bytes + buffer->length, bytes, length);
     buffer->length = required;
     return 0;
+}
+
+// Both native helpers consume the same policy fields and mode numbers.
+int asteriskd_text_writer_policy(struct asteriskd_text_writer *writer,
+    const struct asteriskd_config *config) {
+    unsigned mode;
+    switch (config->app_policy_mode) {
+        case ASTERISKD_APP_POLICY_BLACKLIST: mode = 0U; break;
+        case ASTERISKD_APP_POLICY_WHITELIST: mode = 1U; break;
+        case ASTERISKD_APP_POLICY_GLOBAL: mode = 2U; break;
+        default: return ASTERISKD_CONFIG_INVALID;
+    }
+    asteriskd_text_writer_format(writer, "\"mode\":%u,\"uids\":[", mode);
+    struct asteriskd_uid_cursor cursor = {0};
+    uint32_t uid;
+    size_t count = 0U;
+    while (asteriskd_uid_next(config, &cursor, &uid)) {
+        if (count++) asteriskd_text_writer_literal(writer, ",");
+        asteriskd_text_writer_format(writer, "%u", uid);
+    }
+    asteriskd_text_writer_literal(writer, "],\"bypassUids\":[");
+    for (size_t i = 0U; i < config->bypass_uid_count; ++i) {
+        if (i) asteriskd_text_writer_literal(writer, ",");
+        asteriskd_text_writer_format(writer, "%u", config->bypass_uids[i]);
+    }
+    asteriskd_text_writer_literal(writer, "]");
+    return writer->result;
 }

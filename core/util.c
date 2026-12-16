@@ -38,9 +38,3 @@ int asteriskd_copy_string(char *destination, size_t capacity, const char *source
     memcpy(destination, source, length + 1U);
     return 0;
 }
-
-int asteriskd_compare_u32(const void *left, const void *right) {
-    uint32_t left_value = *(const uint32_t *)left;
-    uint32_t right_value = *(const uint32_t *)right;
-    return left_value < right_value ? -1 : left_value > right_value ? 1 : 0;
-}
