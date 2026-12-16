@@ -313,6 +313,17 @@ int asteriskd_supervisor_rtnl_route_render(struct asteriskd_system_supervisor *s
 int asteriskd_supervisor_rtnl_tether_offload(struct asteriskd_system_supervisor *system,
     uint32_t interface_index, uint32_t priority, bool remove, bool *present);
 
+int asteriskd_supervisor_rtnl_decoy_address(
+    uint32_t interface_index, const unsigned char address[16U], bool add);
+int asteriskd_supervisor_rtnl_decoy_route(
+    uint32_t interface_index, uint32_t table, uint32_t metric, bool add);
+
+/* supervisor/supervisor_ula.c */
+/* Keeps a decoy ULA address and default route on IPv4-only data networks. */
+void asteriskd_supervisor_ula_sync(struct asteriskd_system_supervisor *system);
+/* Removes every decoy this daemon (or an earlier run of it) added. */
+void asteriskd_supervisor_ula_cleanup(struct asteriskd_system_supervisor *system);
+
 /* supervisor/supervisor_xtables.c */
 const char *asteriskd_supervisor_table_name(enum asteriskd_ip_table table);
 int asteriskd_supervisor_xtables_run(struct asteriskd_system_supervisor *system,

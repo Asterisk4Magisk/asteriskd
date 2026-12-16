@@ -33,6 +33,7 @@ struct rtnl_request {
     struct nlmsghdr header;
     union {
         struct rtmsg route;
+        struct ifaddrmsg address;
         struct fib_rule_hdr rule;
         struct rtgenmsg generic;
         struct tcmsg filter;
@@ -859,6 +860,68 @@ int asteriskd_supervisor_rtnl_tether_offload(struct asteriskd_system_supervisor 
     if (result > 0) rtnl_record_error(system, result);
     *present = filter.present;
     return result == 0 ? 0 : -1;
+}
+
+/*
+ * Adds or removes one IPv6 decoy address (/128, no DAD, permanent). Addition
+ * replaces, so repeating it is harmless. Returns 0, a positive errno from the
+ * kernel, or -1 on a transport failure.
+ */
+int asteriskd_supervisor_rtnl_decoy_address(
+    uint32_t interface_index, const unsigned char address[16U], bool add) {
+    if (interface_index == 0U || address == NULL) return -1;
+    int fd = rtnl_open();
+    if (fd < 0) return -1;
+    struct rtnl_request request;
+    memset(&request, 0, sizeof(request));
+    request.header.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifaddrmsg));
+    request.header.nlmsg_type = add ? RTM_NEWADDR : RTM_DELADDR;
+    request.header.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK |
+        (add ? NLM_F_CREATE | NLM_F_REPLACE : 0);
+    request.body.address.ifa_family = AF_INET6;
+    request.body.address.ifa_prefixlen = 128U;
+    request.body.address.ifa_flags = add ? IFA_F_NODAD : 0U;
+    request.body.address.ifa_scope = RT_SCOPE_UNIVERSE;
+    request.body.address.ifa_index = interface_index;
+    int result = rtnl_attribute_add(&request, IFA_LOCAL, address, 16U) != 0 ||
+        rtnl_attribute_add(&request, IFA_ADDRESS, address, 16U) != 0
+        ? -1 : rtnl_transact(fd, &request.header, NULL, NULL);
+    (void)close(fd);
+    return result;
+}
+
+/*
+ * Adds or removes the decoy IPv6 default route of one interface in its own
+ * policy table, with a metric that loses to any real default route.
+ */
+int asteriskd_supervisor_rtnl_decoy_route(
+    uint32_t interface_index, uint32_t table, uint32_t metric, bool add) {
+    if (interface_index == 0U || table == 0U) return -1;
+    int fd = rtnl_open();
+    if (fd < 0) return -1;
+    struct rtnl_request request;
+    memset(&request, 0, sizeof(request));
+    request.header.nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg));
+    request.header.nlmsg_type = add ? RTM_NEWROUTE : RTM_DELROUTE;
+    request.header.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK |
+        (add ? NLM_F_CREATE | NLM_F_REPLACE : 0);
+    struct rtmsg *route = &request.body.route;
+    route->rtm_family = AF_INET6;
+    route->rtm_dst_len = 0U;
+    route->rtm_table = table < 256U ? (unsigned char)table : RT_TABLE_UNSPEC;
+    if (add) {
+        route->rtm_protocol = RTPROT_STATIC;
+        route->rtm_scope = RT_SCOPE_UNIVERSE;
+        route->rtm_type = RTN_UNICAST;
+    } else {
+        route->rtm_scope = RT_SCOPE_NOWHERE;
+    }
+    int result = rtnl_attribute_u32(&request, RTA_OIF, interface_index) != 0 ||
+        rtnl_attribute_u32(&request, RTA_TABLE, table) != 0 ||
+        rtnl_attribute_u32(&request, RTA_PRIORITY, metric) != 0
+        ? -1 : rtnl_transact(fd, &request.header, NULL, NULL);
+    (void)close(fd);
+    return result;
 }
 
 #endif

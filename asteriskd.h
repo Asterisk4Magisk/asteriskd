@@ -382,6 +382,8 @@ struct asteriskd_config {
 
     bool enable_ipv6;
     bool disable_system_ipv6;
+    /* Decoy ULA address and default route on IPv4-only data networks (bpf2socks). */
+    bool enable_ipv6_ula;
     bool enable_local_dns;
     bool dns_enhancement;
     uint64_t core_dns_generation;

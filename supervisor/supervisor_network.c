@@ -96,7 +96,12 @@ int asteriskd_supervisor_effect_open_network(void *opaque) {
     system->network_effect_sink.context = system;
     if (asteriskd_network_set_effect_sink(
             &system->network, &system->network_effect_sink) != 0) return -1;
-    return asteriskd_supervisor_sync_ipv6_guard(system);
+    int guard = asteriskd_supervisor_sync_ipv6_guard(system);
+    if (guard != 0) return guard;
+    // A crashed earlier run may have left decoys behind; start from a clean slate.
+    asteriskd_supervisor_ula_cleanup(system);
+    asteriskd_supervisor_ula_sync(system);
+    return 0;
 }
 
 static int system_getifaddrs(struct ifaddrs **addresses, char *error, size_t error_size) {

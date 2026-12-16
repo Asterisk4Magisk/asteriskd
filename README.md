@@ -258,6 +258,17 @@ depend on rule priority or interface-name prefixes. Restricted `NETWORK` or
 untouched, as do interfaces outside netd's data-network set, including the
 core's TUN. Loopback and `ipsec+` interfaces are always excluded.
 
+`enableIpv6Ula` (optional, default `false`; requires `enableIpv6` and
+`bpf2socks`) adds an IPv6 decoy. bpf2socks rewrites IPv6 destinations at
+`connect()`, but Android only offers IPv6 to applications on networks that have
+a global address and a default route. On every up interface that has a global
+IPv4 address, no real IPv6 address, and is not ignored, virtual or a hotspot
+interface, the daemon adds `2001:db8:a57e:7269::<ifindex>/128` (documentation range, RFC 3849; no DAD) and a
+`::/0` route with metric 9999 in table `1000 + ifindex`. The decoy is replaced
+on every reconcile, removed as soon as real IPv6 appears, and removed at stop
+and at the next start (it is recognised by its prefix, so a crashed run leaves
+nothing behind).
+
 The existing netlink socket watches IPv6 rule changes. Startup obtains one
 `RTM_GETRULE` snapshot through a separate socket with a one-second receive
 timeout; integrity loss or a socket reopen requests another snapshot after

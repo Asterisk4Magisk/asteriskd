@@ -1123,6 +1123,7 @@ static int system_effect_reconcile(void *opaque, bool *active,
         !system->rules_initialized) return -1;
     system->rules_verified = false;
     system->rules_reconciling = true;
+    asteriskd_supervisor_ula_sync(system);
     const char *failed_stage = NULL;
     bool local_bypass_changed[ASTERISKD_IP_FAMILY_COUNT] = {false};
     // Local bypass planning reads the captured mangle tables; only the mangle
@@ -1458,6 +1459,7 @@ static int system_effect_noop(void *opaque) {
 
 static int system_effect_close_network(void *opaque) {
     struct asteriskd_system_supervisor *system = opaque;
+    asteriskd_supervisor_ula_cleanup(system);
     if (!system->network_opened) return 0;
     int result = asteriskd_network_close(&system->network);
     if (result == 0) system->network_opened = false;
@@ -1551,6 +1553,7 @@ static void system_runtime_cleanup_cycle(struct asteriskd_system_supervisor *sys
     asteriskd_supervisor_rule_batch_destroy(&system->rule_commands);
     asteriskd_supervisor_rule_snapshot_destroy(&system->rule_snapshot);
     asteriskd_supervisor_tc_netlink_close(system);
+    asteriskd_supervisor_ula_cleanup(system);
     if (system->network_opened) (void)asteriskd_network_close(&system->network);
     system->network_opened = false;
     asteriskd_child_process_close(&system->core_process);
