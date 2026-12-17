@@ -714,6 +714,71 @@ static int system_populate_proxy_output(struct asteriskd_system_supervisor *syst
     return system_append_policy_output(system, family, chain);
 }
 
+/*
+ * Fake ICMP echo chains. Every echo request is answered by the local kernel
+ * unless it is exempt: loopback, root and radio, the core's group, apps that
+ * bypass the proxy, ignored interfaces and the configured bypass CIDRs.
+ */
+static int system_append_fake_icmp_exception(struct asteriskd_system_supervisor *system,
+    enum asteriskd_ip_family family, enum asteriskd_ip_table table, const char *chain,
+    const char *const *arguments, size_t count) {
+    return asteriskd_supervisor_xtables_zero(system, family, table, "-A", chain, arguments, count);
+}
+
+static int system_populate_fake_icmp(struct asteriskd_system_supervisor *system,
+    enum asteriskd_ip_family family, enum asteriskd_ip_table table, const char *chain,
+    bool output) {
+    const struct asteriskd_config *config = &system->loaded_config.config;
+    if (output) {
+        const char *loopback[] = {"-o", "lo", "-j", "RETURN"};
+        const char *core_group[] = {"-m", "owner", "--gid-owner", "3005", "-j", "RETURN"};
+        const char *root[] = {"-m", "owner", "--uid-owner", "0", "-j", "RETURN"};
+        const char *radio[] = {"-m", "owner", "--uid-owner", "1001", "-j", "RETURN"};
+        if (system_append_fake_icmp_exception(system, family, table, chain, loopback, 4U) != 0 ||
+            system_append_fake_icmp_exception(system, family, table, chain, core_group, 6U) != 0 ||
+            system_append_fake_icmp_exception(system, family, table, chain, root, 6U) != 0 ||
+            system_append_fake_icmp_exception(system, family, table, chain, radio, 6U) != 0) return -1;
+        if (!config->matcher.enabled && config->app_policy_mode == ASTERISKD_APP_POLICY_BLACKLIST) {
+            struct asteriskd_uid_cursor cursor = {0};
+            uint32_t uid;
+            while (asteriskd_uid_next(config, &cursor, &uid)) {
+                char uid_text[16U];
+                if (snprintf(uid_text, sizeof(uid_text), "%" PRIu32, uid) <= 0) return -1;
+                const char *arguments[] = {"-m", "owner", "--uid-owner", uid_text, "-j", "RETURN"};
+                if (system_append_fake_icmp_exception(
+                        system, family, table, chain, arguments, 6U) != 0) return -1;
+            }
+        }
+    }
+    for (size_t index = 0U; index < config->ignored_interface_count; ++index) {
+        const char *arguments[] = {output ? "-o" : "-i", config->ignored_interfaces[index],
+            "-j", "RETURN"};
+        if (system_append_fake_icmp_exception(system, family, table, chain, arguments, 4U) != 0) {
+            return -1;
+        }
+    }
+    for (size_t index = 0U; index < config->bypass_private_cidr_count; ++index) {
+        const char *cidr = config->bypass_private_cidrs[index];
+        char canonical[ASTERISKD_MAX_CIDR];
+        if (!system_cidr_matches_family(cidr, family)) continue;
+        if (system_canonical_cidr(family, cidr, canonical, sizeof(canonical)) != 0) return -1;
+        const char *arguments[] = {"-d", canonical, "-j", "RETURN"};
+        if (system_append_fake_icmp_exception(system, family, table, chain, arguments, 4U) != 0) {
+            return -1;
+        }
+    }
+    if (family == ASTERISKD_IP_FAMILY_IPV4) {
+        const char *answer[] = {"-p", "icmp", "-m", "icmp", "--icmp-type", "8", "-j", "REDIRECT"};
+        return system_append_fake_icmp_exception(system, family, table, chain, answer, 8U);
+    }
+    const char *mark[] = {"-p", "ipv6-icmp", "-m", "icmp6", "--icmpv6-type", "128",
+        "-j", "MARK", "--set-xmark", ASTERISKD_ROUTE_MATCH};
+    const char *drop[] = {"-p", "ipv6-icmp", "-m", "icmp6", "--icmpv6-type", "128", "-j", "DROP"};
+    return config->enable_ipv6
+        ? system_append_fake_icmp_exception(system, family, table, chain, mark, 10U)
+        : system_append_fake_icmp_exception(system, family, table, chain, drop, 8U);
+}
+
 static int system_populate_private_chain(
     struct asteriskd_system_supervisor *system,
     const struct asteriskd_private_chain_group *group, const char *chain) {
@@ -794,6 +859,15 @@ static int system_populate_private_chain(
         return asteriskd_supervisor_xtables_zero(system, ASTERISKD_IP_FAMILY_IPV4,
             ASTERISKD_IP_TABLE_FILTER, "-A", chain, reject,
             sizeof(reject) / sizeof(reject[0]));
+    }
+    if (group->chain_id == ASTERISKD_CHAIN_FAKE_ICMP6) {
+        return system_populate_fake_icmp(system, family, ASTERISKD_IP_TABLE_MANGLE, chain,
+            strcmp(chain, asteriskd_owned_resource_catalog()->fake_icmp6_output_chain) == 0);
+    }
+    if (group->chain_id == ASTERISKD_CHAIN_FAKE_DNS &&
+        system->loaded_config.config.enable_fake_icmp) {
+        return system_populate_fake_icmp(system, family, ASTERISKD_IP_TABLE_NAT, chain,
+            strcmp(chain, asteriskd_owned_resource_catalog()->fake_dns_output_chain) == 0);
     }
     if (group->chain_id == ASTERISKD_CHAIN_FAKE_DNS) {
         const char *pool = system->loaded_config.config.fake_dns_ipv4_pool;

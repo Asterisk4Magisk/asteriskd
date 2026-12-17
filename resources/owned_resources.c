@@ -63,6 +63,10 @@ static const struct asteriskd_owned_chain owned_chains[] = {
         "ASTERISK_TUN6_OUTPUT"},
     {ASTERISKD_IP_FAMILY_IPV6, ASTERISKD_IP_TABLE_FILTER,
         "ASTERISK_TUN6_FORWARD"},
+    {ASTERISKD_IP_FAMILY_IPV6, ASTERISKD_IP_TABLE_MANGLE,
+        "ASTERISK_FAKE_ICMP6"},
+    {ASTERISKD_IP_FAMILY_IPV6, ASTERISKD_IP_TABLE_MANGLE,
+        "ASTERISK_FAKE_ICMP6_PRE"},
 };
 
 static const struct asteriskd_owned_hook owned_hooks[] = {
@@ -92,6 +96,10 @@ static const struct asteriskd_owned_hook owned_hooks[] = {
         "OUTPUT", false, "ASTERISK_FAKE_IP_ICMP"},
     {ASTERISKD_IP_FAMILY_IPV4, ASTERISKD_IP_TABLE_NAT,
         "PREROUTING", false, "ASTERISK_FAKE_IP_ICMP_PRE"},
+    {ASTERISKD_IP_FAMILY_IPV6, ASTERISKD_IP_TABLE_MANGLE,
+        "OUTPUT", false, "ASTERISK_FAKE_ICMP6"},
+    {ASTERISKD_IP_FAMILY_IPV6, ASTERISKD_IP_TABLE_MANGLE,
+        "PREROUTING", false, "ASTERISK_FAKE_ICMP6_PRE"},
     {ASTERISKD_IP_FAMILY_IPV6, ASTERISKD_IP_TABLE_MANGLE,
         "PREROUTING", ASTERISKD_DNS_UDP, "DROP"},
     {ASTERISKD_IP_FAMILY_IPV6, ASTERISKD_IP_TABLE_FILTER,
@@ -138,6 +146,8 @@ static const struct asteriskd_owned_resource_catalog owned_resource_catalog = {
     .b2s_root = "/sys/fs/bpf/asterisk/bpf2socks",
     .fake_dns_output_chain = "ASTERISK_FAKE_IP_ICMP",
     .fake_dns_prerouting_chain = "ASTERISK_FAKE_IP_ICMP_PRE",
+    .fake_icmp6_output_chain = "ASTERISK_FAKE_ICMP6",
+    .fake_icmp6_prerouting_chain = "ASTERISK_FAKE_ICMP6_PRE",
     .chains = owned_chains,
     .chain_count = sizeof(owned_chains) / sizeof(owned_chains[0]),
     .hooks = owned_hooks,

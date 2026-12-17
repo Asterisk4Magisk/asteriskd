@@ -67,6 +67,60 @@ static int transaction_add_hook(struct asteriskd_traffic_hook_group *group,
     return target == NULL ? 0 : ASTERISKD_CONFIG_INVALID;
 }
 
+/*
+ * IPv6 echo requests are marked into the loopback-only policy table that
+ * TPROXY already owns (`local default dev lo`), so the local kernel answers
+ * them and no IPv6 NAT is needed. Without IPv6 proxying they are dropped
+ * instead, so the real address is not exposed.
+ */
+static int transaction_add_fake_icmp6(
+    const struct asteriskd_config *config, struct asteriskd_rule_transaction_plan *plan) {
+    if (config->disable_system_ipv6) return 0;
+    const struct asteriskd_owned_resource_catalog *catalog =
+        asteriskd_owned_resource_catalog();
+    const char *output = catalog->fake_icmp6_output_chain;
+    const char *prerouting = catalog->fake_icmp6_prerouting_chain;
+    struct asteriskd_private_chain_group *group = transaction_add_private_group(plan,
+        ASTERISKD_IP_FAMILY_IPV6, ASTERISKD_IP_TABLE_MANGLE, ASTERISKD_CHAIN_FAKE_ICMP6);
+    if (group == NULL || asteriskd_copy_string(group->names[0], ASTERISKD_MAX_CHAIN_NAME, output) != 0 ||
+        asteriskd_copy_string(group->names[1], ASTERISKD_MAX_CHAIN_NAME, prerouting) != 0) {
+        return ASTERISKD_CONFIG_INVALID;
+    }
+    group->name_count = 2U;
+    struct asteriskd_traffic_hook_group *hooks = transaction_add_hook_group(plan,
+        ASTERISKD_IP_FAMILY_IPV6, ASTERISKD_IP_TABLE_MANGLE,
+        ASTERISKD_CHAIN_FAKE_ICMP6, ASTERISKD_RULE_FAKE_ICMP6_ENTRY);
+    if (transaction_add_hook(hooks, ASTERISKD_BUILTIN_OUTPUT, true,
+            ASTERISKD_HOOK_JUMP, false, output) != 0 ||
+        transaction_add_hook(hooks, ASTERISKD_BUILTIN_PREROUTING, true,
+            ASTERISKD_HOOK_JUMP, false, prerouting) != 0) return ASTERISKD_CONFIG_INVALID;
+    if (!config->enable_ipv6) return 0;
+    if (plan->route_count + 2U > ASTERISKD_RULE_TRANSACTION_MAX_ROUTES) {
+        return ASTERISKD_CONFIG_INVALID;
+    }
+    struct asteriskd_route_effect *rule = &plan->routes[plan->route_count++];
+    struct asteriskd_route_effect *route = &plan->routes[plan->route_count++];
+    memset(rule, 0, sizeof(*rule));
+    memset(route, 0, sizeof(*route));
+    rule->kind = ASTERISKD_ROUTE_EFFECT_IP_RULE;
+    rule->family = ASTERISKD_IP_FAMILY_IPV6;
+    rule->table = ASTERISKD_TPROXY_TABLE;
+    rule->priority = ASTERISKD_ROUTE_RULE_PRIORITY;
+    rule->mark = ASTERISKD_PRIMARY_MARK;
+    rule->mark_mask = ASTERISKD_MARK_MASK;
+    rule->ip_rule_id = ASTERISKD_IP_RULE_TPROXY;
+    route->kind = ASTERISKD_ROUTE_EFFECT_ROUTE;
+    route->family = ASTERISKD_IP_FAMILY_IPV6;
+    route->table = ASTERISKD_TPROXY_TABLE;
+    route->local_route = true;
+    route->route_id = ASTERISKD_ROUTE_TPROXY;
+    if (asteriskd_copy_string(route->destination, sizeof(route->destination), "default") != 0 ||
+        asteriskd_copy_string(route->interface_name, sizeof(route->interface_name), "lo") != 0) {
+        return ASTERISKD_CONFIG_INVALID;
+    }
+    return 0;
+}
+
 static int transaction_add_fake_dns(
     struct asteriskd_rule_transaction_plan *plan) {
     const struct asteriskd_owned_resource_catalog *catalog =
@@ -181,7 +235,11 @@ int asteriskd_rule_transaction_plan_build(const struct asteriskd_config *config,
             return ASTERISKD_CONFIG_INVALID;
         }
     }
-    if (config->enable_fake_dns && transaction_add_fake_dns(plan) != 0) {
+    if ((config->enable_fake_dns || config->enable_fake_icmp) &&
+        transaction_add_fake_dns(plan) != 0) {
+        return ASTERISKD_CONFIG_INVALID;
+    }
+    if (config->enable_fake_icmp && transaction_add_fake_icmp6(config, plan) != 0) {
         return ASTERISKD_CONFIG_INVALID;
     }
     if (transaction_add_stats_guard(plan, config) != 0) {

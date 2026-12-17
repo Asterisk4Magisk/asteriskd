@@ -272,6 +272,27 @@ An incomplete startup scan is retried even with IPv6 disabled. Cleanup
 remains pending across partial writes and is retried before the supervisor
 releases the listener.
 
+`enableFakeIcmp` (BPF2SOCKS only) answers every ICMP echo request on the
+device, because BPF2SOCKS carries only TCP and UDP. The local kernel generates
+the reply, so the destination is never contacted and any address answers with a
+near-zero round trip. IPv4 reuses the fake DNS `nat` chains
+`ASTERISK_FAKE_IP_ICMP` (OUTPUT) and `ASTERISK_FAKE_IP_ICMP_PRE` (PREROUTING,
+which also covers hotspot clients), but matches every destination instead of
+only the fake DNS pool and redirects type 8 to loopback. IPv6 uses the `mangle`
+chains `ASTERISK_FAKE_ICMP6` and `ASTERISK_FAKE_ICMP6_PRE`: with `enableIpv6`
+echo requests (type 128) are marked into the existing loopback-only policy
+table (`local default dev lo`, priority `12999`), so no IPv6 NAT is needed;
+without it they are dropped so the real address is not exposed. Neither chain is
+created when `disableSystemIpv6` is set for IPv6.
+
+Both families return before faking for loopback, uid 0 and 1001, group 3005
+(the core), blacklisted apps, ignored interfaces and `bypassPrivateCidrs`.
+Only echo requests are matched, so NDP and ICMP errors are untouched. Verifying
+the IPv6 rule accepts `icmp6`, `ipv6-icmp` and `icmpv6` as the same
+protocol and match name, because iptables releases print them differently.
+`enableFakeIcmp` is rejected for any mode other than BPF2SOCKS. Detectors can
+still spot fake replies, for example a reply from an unreachable host.
+
 `disableSystemIpv6` disables IPv6 only on netd data networks available to
 ordinary applications. The guard identifies them from IPv6 FIB rules: a global
 explicit-network fwmark rule with a nonzero netId, permission `NONE`, and no UID

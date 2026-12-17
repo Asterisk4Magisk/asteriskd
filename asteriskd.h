@@ -389,6 +389,8 @@ struct asteriskd_config {
     bool dns_enhancement;
     uint64_t core_dns_generation;
     bool enable_fake_dns;
+    /* BPF2SOCKS only: answer every ICMP echo request locally instead of sending it out. */
+    bool enable_fake_icmp;
     bool has_fake_dns_ipv4_pool;
     char fake_dns_ipv4_pool[ASTERISKD_MAX_CIDR];
     char ignored_interfaces[ASTERISKD_MAX_INTERFACES][ASTERISKD_MAX_INTERFACE_NAME];
@@ -1022,6 +1024,7 @@ enum asteriskd_chain_id {
     ASTERISKD_CHAIN_LOCAL_BYPASS,
     ASTERISKD_CHAIN_HOTSPOT,
     ASTERISKD_CHAIN_STATS_GUARD,
+    ASTERISKD_CHAIN_FAKE_ICMP6,
     ASTERISKD_CHAIN_COUNT,
 };
 
@@ -1033,6 +1036,7 @@ enum asteriskd_rule_id {
     ASTERISKD_RULE_LOCAL_BYPASS_ENTRY,
     ASTERISKD_RULE_HOTSPOT_ENTRY,
     ASTERISKD_RULE_STATS_GUARD_ENTRY,
+    ASTERISKD_RULE_FAKE_ICMP6_ENTRY,
     ASTERISKD_RULE_COUNT,
 };
 
@@ -1104,6 +1108,8 @@ struct asteriskd_owned_resource_catalog {
     const char *b2s_root;
     const char *fake_dns_output_chain;
     const char *fake_dns_prerouting_chain;
+    const char *fake_icmp6_output_chain;
+    const char *fake_icmp6_prerouting_chain;
     const struct asteriskd_owned_chain *chains;
     size_t chain_count;
     const struct asteriskd_owned_hook *hooks;

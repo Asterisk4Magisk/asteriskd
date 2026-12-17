@@ -629,10 +629,11 @@ static int parse_network(
     static const char *const names[] = {
         "enableIpv6", "disableSystemIpv6", "enableLocalDns", "enableFakeDns", "fakeDnsIpv4Pool",
         "ignoredInterfaces", "virtualInterfaces", "hotspotInterfaces", "proxyPrivateCidrs",
-        "bypassPrivateCidrs", "appPolicy",
+        "bypassPrivateCidrs", "appPolicy", "enableFakeIcmp",
     };
-    size_t values[11];
-    if (object_fields(document, object, names, 11U, values) != 0 ||
+    size_t values[12];
+    if (object_fields(document, object, names, 12U, values) != 0 ||
+        parse_bool(document, values[11], &config->enable_fake_icmp) != 0 ||
         parse_bool(document, values[0], &config->enable_ipv6) != 0 ||
         parse_bool(document, values[1], &config->disable_system_ipv6) != 0 ||
         parse_bool(document, values[2], &config->enable_local_dns) != 0 ||
@@ -1049,6 +1050,7 @@ static int validate_cross_fields(struct asteriskd_config *config) {
     if (config->mode == ASTERISKD_MODE_EBPF && config->readiness_timeout_milliseconds < 1000U) return -1;
     if (config->core_type != ASTERISKD_CORE_MIHOMO && config->has_age_secret_key) return -1;
     if (config->enable_ipv6 && config->disable_system_ipv6) return -1;
+    if (config->enable_fake_icmp && config->mode != ASTERISKD_MODE_BPF2SOCKS) return -1;
     if (config->enable_fake_dns) {
         const char *slash = strrchr(config->fake_dns_ipv4_pool, '/');
         if (!config->has_fake_dns_ipv4_pool || canonical_cidr(config->fake_dns_ipv4_pool, AF_INET, NULL) != 0 || slash == NULL) return -1;

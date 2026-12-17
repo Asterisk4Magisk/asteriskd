@@ -401,6 +401,20 @@ size_t asteriskd_xtables_hook_arguments(
     return count;
 }
 
+/*
+ * iptables releases print the ICMPv6 protocol and match under different
+ * names ("icmpv6", "ipv6-icmp", "icmp6"); accept any spelling for either.
+ */
+static size_t icmpv6_alias_length(const char *text, size_t length) {
+    static const char *const aliases[] = {"ipv6-icmp", "icmpv6", "icmp6"};
+    for (size_t index = 0U; index < sizeof(aliases) / sizeof(aliases[0]); ++index) {
+        size_t size = strlen(aliases[index]);
+        if (size <= length && memcmp(text, aliases[index], size) == 0 &&
+            (size == length || text[size] == ' ')) return size;
+    }
+    return 0U;
+}
+
 static bool xtables_rule_matches(const char *rule, size_t length,
     const char *const *arguments, size_t count) {
     for (size_t i = 0U; i < count; ++i) {
@@ -410,6 +424,13 @@ static bool xtables_rule_matches(const char *rule, size_t length,
         }
         const char *token = arguments[i];
         size_t size = token ? strnlen(token, ASTERISKD_MAX_CHILD_ARG) : 0U;
+        if (size != 0U && icmpv6_alias_length(token, size) == size) {
+            size_t observed = icmpv6_alias_length(rule, length);
+            if (observed == 0U) return false;
+            rule += observed;
+            length -= observed;
+            continue;
+        }
         if (!size || size >= ASTERISKD_MAX_CHILD_ARG || size > length ||
             memcmp(rule, token, size) || strpbrk(token, " \t\r\n")) return false;
         rule += size;
