@@ -603,7 +603,7 @@ static int system_reconcile_owned_bpf_catalog(const char *path, bool remove) {
     if (!remove) { result = 0; goto done; }
     if (b2s_fd >= 0) {
         if (snprintf(b2s_path, sizeof(b2s_path), "/proc/self/fd/%d", b2s_fd) <= 0 ||
-            asterisk_cgroup_detach_pins("/sys/fs/cgroup", b2s_path) != 0) goto done;
+            asterisk_cgroup_detach_pins(asteriskd_b2s_cgroup_path(), b2s_path) != 0) goto done;
     }
     for (size_t i = 0U; i < pin_count; ++i) {
         if (pins[i].object_fd < 0) continue;

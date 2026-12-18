@@ -849,16 +849,6 @@ static int control_encode_event_line(
     return control_builder_finish(&builder, out_length);
 }
 
-static size_t control_next_direct(
-    const struct asteriskd_json_document *document,
-    size_t parent,
-    size_t start) {
-    for (size_t index = start; index < document->token_count; ++index) {
-        if (document->tokens[index].parent == parent) return index;
-    }
-    return CONTROL_TOKEN_NONE;
-}
-
 static int control_hex_digit(char value, uint32_t *out) {
     if (value >= '0' && value <= '9') *out = (uint32_t)(value - '0');
     else if (value >= 'a' && value <= 'f') *out = (uint32_t)(value - 'a' + 10);
@@ -1024,9 +1014,9 @@ static int control_object_values(
     size_t cursor = object + 1U;
     size_t pairs = 0U;
     while (true) {
-        size_t key = control_next_direct(document, object, cursor);
+        size_t key = asteriskd_json_next_direct(document, object, cursor);
         if (key == CONTROL_TOKEN_NONE) break;
-        size_t value = control_next_direct(document, object, key + 1U);
+        size_t value = asteriskd_json_next_direct(document, object, key + 1U);
         if (value == CONTROL_TOKEN_NONE || document->tokens[key].type != ASTERISKD_JSON_STRING) return -1;
         size_t found = CONTROL_TOKEN_NONE;
         for (size_t index = 0U; index < name_count; ++index) {
@@ -1051,9 +1041,9 @@ static size_t control_count_named_values(
     size_t count = 0U;
     size_t cursor = object + 1U;
     while (true) {
-        size_t key = control_next_direct(document, object, cursor);
+        size_t key = asteriskd_json_next_direct(document, object, cursor);
         if (key == CONTROL_TOKEN_NONE) break;
-        size_t value = control_next_direct(document, object, key + 1U);
+        size_t value = asteriskd_json_next_direct(document, object, key + 1U);
         if (value == CONTROL_TOKEN_NONE) return SIZE_MAX;
         if (control_token_string_equals(document, key, name)) {
             ++count;
@@ -1307,7 +1297,7 @@ static int control_parse_snapshot(
     int previous_category = -1;
     size_t cursor = rule_values[2] + 1U;
     for (size_t index = 0U; index < document->tokens[rule_values[2]].child_count; ++index) {
-        size_t token = control_next_direct(document, rule_values[2], cursor);
+        size_t token = asteriskd_json_next_direct(document, rule_values[2], cursor);
         int category;
         if (token == CONTROL_TOKEN_NONE || control_parse_enum(document, token, control_category_names,
             ASTERISKD_RULE_CATEGORY_COUNT, &category) != 0 || category <= previous_category) return -1;
@@ -2572,32 +2562,25 @@ size_t asteriskd_control_server_interests(
     return count;
 }
 
+static uint64_t control_client_deadline(const struct control_server_client *client) {
+    if (!client->request_processed || (client->watch && client->watch_initial_remaining) ||
+        (!client->watch && !client->pending_stop && client->output_length))
+        return client->request_deadline;
+    if (client->watch && client->output_length)
+        return control_deadline_after(client->last_write_progress, ASTERISKD_CONTROL_WATCH_STALL_MILLIS);
+    return UINT64_MAX;
+}
+
 bool asteriskd_control_server_next_deadline(
-    const struct asteriskd_control_server *server,
-    uint64_t *out) {
-    if (server == NULL || out == NULL) return false;
+    const struct asteriskd_control_server *server, uint64_t *out) {
+    if (!server || !out) return false;
     bool present = false;
     uint64_t deadline = 0U;
     for (size_t index = 0U; index < ASTERISKD_CONTROL_MAX_CLIENTS; ++index) {
         const struct control_server_client *client = &server->clients[index];
         if (!client->active) continue;
-        uint64_t candidate;
-        bool has_candidate;
-        if (!client->request_processed ||
-            (client->watch && client->watch_initial_remaining != 0U) ||
-            (!client->watch && !client->pending_stop && client->output_length != 0U)) {
-            candidate = client->request_deadline;
-            has_candidate = true;
-        } else if (client->watch && client->output_length != 0U) {
-            candidate = control_deadline_after(
-                client->last_write_progress,
-                ASTERISKD_CONTROL_WATCH_STALL_MILLIS);
-            has_candidate = true;
-        } else {
-            has_candidate = false;
-            candidate = 0U;
-        }
-        if (has_candidate && (!present || candidate < deadline)) {
+        uint64_t candidate = control_client_deadline(client);
+        if (candidate != UINT64_MAX && (!present || candidate < deadline)) {
             present = true;
             deadline = candidate;
         }
@@ -2654,16 +2637,8 @@ int asteriskd_control_server_tick(
             }
         }
 
-        bool request_deadline_active = !client->request_processed ||
-            (client->watch && client->watch_initial_remaining != 0U) ||
-            (!client->watch && !client->pending_stop && client->output_length != 0U);
-        bool expired_request = request_deadline_active && now >= client->request_deadline;
-        bool stalled_output = client->watch &&
-            client->watch_initial_remaining == 0U && client->output_length != 0U &&
-            now >= control_deadline_after(
-                client->last_write_progress,
-                ASTERISKD_CONTROL_WATCH_STALL_MILLIS);
-        if (expired_request || stalled_output) {
+        uint64_t deadline = control_client_deadline(client);
+        if (deadline != UINT64_MAX && now >= deadline) {
             control_server_client_close(server, client);
         }
     }

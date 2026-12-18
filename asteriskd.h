@@ -64,6 +64,7 @@ struct asteriskd_resource_operation;
 // A readiness check reads one /proc listing; a short interval keeps the
 // notice delay small for children that become ready a few hundred ms in.
 #define ASTERISKD_READINESS_POLL_INTERVAL_MILLIS 20U
+#define ASTERISKD_EBPF_SURVIVAL_MILLIS 1000U
 #define ASTERISKD_ANONYMOUS_CREATE_CLOEXEC UINT32_C(0x1)
 #define ASTERISKD_ANONYMOUS_CREATE_ALLOW_SEALING UINT32_C(0x2)
 #define ASTERISKD_ANONYMOUS_SEAL_WRITE UINT32_C(0x1)
@@ -246,9 +247,9 @@ int asteriskd_wifi_monitor_fd(const struct asteriskd_wifi_monitor *);
 int asteriskd_wifi_monitor_baseline(
     const struct asteriskd_wifi_monitor *, enum asteriskd_wifi_transition *,
     struct asteriskd_wifi_identity *);
-int asteriskd_wifi_monitor_handle(
-    struct asteriskd_wifi_monitor *, enum asteriskd_wifi_transition *,
-    struct asteriskd_wifi_identity *, bool *, char *, size_t);
+bool asteriskd_wifi_identity_equal(
+    const struct asteriskd_wifi_identity *, const struct asteriskd_wifi_identity *);
+int asteriskd_wifi_monitor_handle(struct asteriskd_wifi_monitor *, char *, size_t);
 bool asteriskd_wifi_monitor_next_deadline(
     const struct asteriskd_wifi_monitor *, uint64_t *);
 int asteriskd_wifi_monitor_take_reconcile(
@@ -505,6 +506,7 @@ struct asteriskd_lifecycle {
     atomic_int child_exit_status;
 };
 
+size_t asteriskd_json_next_direct(const struct asteriskd_json_document *, size_t, size_t);
 int asteriskd_json_parse(const char *, size_t, struct asteriskd_json_document *, char *, size_t);
 void asteriskd_json_document_destroy(struct asteriskd_json_document *);
 bool asteriskd_interface_selector_valid(const char *);
@@ -853,6 +855,7 @@ enum asteriskd_readiness_result {
 struct asteriskd_readiness_tracker {
     enum asteriskd_child_role role;
     enum asteriskd_mode mode;
+    uint64_t ready_after_milliseconds;
     uint64_t deadline_milliseconds;
     bool initialized;
 };
@@ -1114,6 +1117,7 @@ struct asteriskd_owned_resource_catalog {
 };
 
 const struct asteriskd_owned_resource_catalog *asteriskd_owned_resource_catalog(void);
+const char *asteriskd_b2s_cgroup_path(void);
 const char *asteriskd_owned_pin_path(enum asteriskd_pin_id);
 
 enum asteriskd_reconcile_phase {
@@ -2167,7 +2171,6 @@ void asteriskd_log_diagnostic(
     int (*)(void *, const char *, size_t), void *);
 void asteriskd_log_stderr(
     enum asteriskd_log_level, enum asteriskd_component, const char *);
-int asteriskd_log_flush_expired(struct asteriskd_logger *, uint64_t);
 int asteriskd_log_close(struct asteriskd_logger *);
 
 struct asteriskd_address_set {

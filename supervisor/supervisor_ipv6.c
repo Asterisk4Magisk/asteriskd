@@ -371,10 +371,13 @@ void asteriskd_supervisor_ipv6_fallback_clear(struct asteriskd_system_supervisor
             "IPv6 UID routing cleanup incomplete");
 }
 
+bool asteriskd_supervisor_ipv6_sync_ready(const struct asteriskd_system_supervisor *system) {
+    return system->network_opened && system->rules_verified && !system->cleanup_in_progress &&
+        system->state.phase == ASTERISKD_PHASE_RUNNING;
+}
+
 void asteriskd_supervisor_ipv6_fallback_sync(struct asteriskd_system_supervisor *system) {
-    if (!system->network_opened || !system->rules_verified || system->cleanup_in_progress ||
-        system->state.phase != ASTERISKD_PHASE_RUNNING)
-        return;
+    if (!asteriskd_supervisor_ipv6_sync_ready(system)) return;
     system->ipv6_initial_sync = false;
     struct asteriskd_network_runtime *network = &system->network;
     if (!network->ipv6_fallback || network->ipv6_failures >= ASTERISKD_IPV6_FAILURE_LIMIT) {

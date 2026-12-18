@@ -15,12 +15,11 @@ static bool system_startup_components_verified(
         (!matcher_required || matcher_verified) && rules_initialized && rules_verified;
 }
 
-static bool system_action_source_active_state(
-    bool spawned, bool reaped, enum asteriskd_poll_source_kind kind) {
-    (void)reaped;
-    return spawned && kind >= ASTERISKD_POLL_PROCESS_EXEC_ERROR &&
-        kind <= ASTERISKD_POLL_PROCESS_PIDFD;
-}
+enum system_child_slot {
+    SYSTEM_CHILD_CORE,
+    SYSTEM_CHILD_HELPER,
+    SYSTEM_CHILD_ACTION,
+};
 
 static bool system_event_is_final(enum asteriskd_control_event_type type) {
     return type == ASTERISKD_CONTROL_EVENT_STOPPED ||
@@ -47,33 +46,6 @@ int asteriskd_supervisor_runtime_clock(void *opaque, int64_t *milliseconds) {
     return 0;
 }
 
-static int system_runtime_local_time(void *opaque, struct asteriskd_local_time *output) {
-    (void)opaque;
-    if (output == NULL) return -1;
-    struct timespec now;
-    struct tm local;
-    if (clock_gettime(CLOCK_REALTIME, &now) != 0 ||
-        localtime_r(&now.tv_sec, &local) == NULL) return -1;
-    char offset[8U];
-    if (strftime(offset, sizeof(offset), "%z", &local) != 5U ||
-        (offset[0] != '+' && offset[0] != '-')) return -1;
-    int hours = (offset[1] - '0') * 10 + offset[2] - '0';
-    int minutes = (offset[3] - '0') * 10 + offset[4] - '0';
-    if (hours > 23 || minutes > 59) return -1;
-    int sign = offset[0] == '-' ? -1 : 1;
-    *output = (struct asteriskd_local_time){
-        .year = local.tm_year + 1900,
-        .month = local.tm_mon + 1,
-        .day = local.tm_mday,
-        .hour = local.tm_hour,
-        .minute = local.tm_min,
-        .second = local.tm_sec,
-        .millisecond = (int)(now.tv_nsec / 1000000L),
-        .utc_offset_minutes = sign * (hours * 60 + minutes),
-    };
-    return 0;
-}
-
 static int system_runtime_add_source(struct asteriskd_poll_builder *builder, int fd,
     short events, enum asteriskd_poll_source_kind kind, uint32_t slot, uint64_t generation) {
     if (fd < 0) return 0;
@@ -85,6 +57,21 @@ static int system_runtime_add_source(struct asteriskd_poll_builder *builder, int
         .generation = generation,
     };
     return asteriskd_poll_builder_add(builder, &source);
+}
+
+static int system_add_child_sources(struct asteriskd_poll_builder *builder,
+    const struct asteriskd_child_process *process, enum system_child_slot slot, bool watch_pidfd) {
+    uint64_t generation = (uint64_t)process->pid;
+    if (process->owns_setup_status_fd && system_runtime_add_source(builder,
+            process->setup_status_fd, POLLIN, ASTERISKD_POLL_PROCESS_EXEC_ERROR, slot, generation))
+        return -1;
+    if (process->owns_stdout_fd && system_runtime_add_source(builder,
+            process->stdout_fd, POLLIN, ASTERISKD_POLL_PROCESS_STDOUT, slot, generation)) return -1;
+    if (process->owns_stderr_fd && system_runtime_add_source(builder,
+            process->stderr_fd, POLLIN, ASTERISKD_POLL_PROCESS_STDERR, slot, generation)) return -1;
+    if (watch_pidfd && process->owns_pidfd && system_runtime_add_source(builder,
+            process->pidfd, POLLIN, ASTERISKD_POLL_PROCESS_PIDFD, slot, generation)) return -1;
+    return 0;
 }
 
 static void system_runtime_min_deadline(
@@ -147,22 +134,27 @@ static void system_service_take_actions(struct asteriskd_system_supervisor *syst
     if (system->service_resume_requested) delta->flags |= ASTERISKD_DELTA_SERVICE_RESUME;
     system->service_pause_requested = false;
     system->service_resume_requested = false;
+    // Wi-Fi debounce expires without an fd dispatch.
+    if (system->stop_requested) {
+        system->stop_requested = false;
+        if (!(delta->flags & ASTERISKD_DELTA_STOP_REQUESTED)) {
+            delta->flags |= ASTERISKD_DELTA_STOP_REQUESTED;
+            delta->stop_reason = ASTERISKD_LIFECYCLE_REASON_CONTROL_STOP;
+        }
+    }
 }
 
-static int system_service_timer_arm(struct asteriskd_system_supervisor *system) {
+static int system_service_timer_arm(struct asteriskd_system_supervisor *system, time_t now) {
     if (!system->service_timer_fd_owned || system->service_timer_fd < 0) return 0;
     struct itimerspec timer;
     memset(&timer, 0, sizeof(timer));
     const struct asteriskd_service_control_config *control =
         &system->loaded_config.config.service_control;
     if (control->enabled && control->schedule.enabled) {
-        time_t now = time(NULL);
         time_t next_start = 0;
         time_t next_stop = 0;
-        bool has_start = now != (time_t)-1 &&
-            asteriskd_cron_next(&control->schedule.start, now, &next_start) == 0;
-        bool has_stop = now != (time_t)-1 &&
-            asteriskd_cron_next(&control->schedule.stop, now, &next_stop) == 0;
+        bool has_start = asteriskd_cron_next(&control->schedule.start, now, &next_start) == 0;
+        bool has_stop = asteriskd_cron_next(&control->schedule.stop, now, &next_stop) == 0;
         time_t next = has_start && has_stop
             ? (next_start < next_stop ? next_start : next_stop)
             : has_start ? next_start : has_stop ? next_stop : 0;
@@ -177,7 +169,7 @@ static int system_service_reconcile_time(struct asteriskd_system_supervisor *sys
     if (now == (time_t)-1) return -1;
     system_service_apply_action(system,
         asteriskd_service_control_reconcile_time(&system->service_control, now));
-    return system_service_timer_arm(system);
+    return system_service_timer_arm(system, now);
 }
 
 static int system_service_timer_dispatch(struct asteriskd_system_supervisor *system) {
@@ -188,21 +180,6 @@ static int system_service_timer_dispatch(struct asteriskd_system_supervisor *sys
     } while (count < 0 && errno == EINTR);
     if (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != ECANCELED) return -1;
     return system_service_reconcile_time(system);
-}
-
-static int system_service_wifi_dispatch(struct asteriskd_system_supervisor *system) {
-    enum asteriskd_wifi_transition transition = ASTERISKD_WIFI_TRANSITION_BASELINE_DISCONNECTED;
-    struct asteriskd_wifi_identity identity;
-    bool has_transition = false;
-    char error[128U];
-    if (asteriskd_wifi_monitor_handle(&system->wifi_monitor, &transition,
-            &identity, &has_transition, error, sizeof(error)) != 0) return -1;
-    if (has_transition) {
-        system_service_apply_action(system,
-            asteriskd_service_control_on_wifi(
-                &system->service_control, transition, &identity));
-    }
-    return 0;
 }
 
 static int system_service_wifi_reconcile(
@@ -229,38 +206,7 @@ static int system_runtime_prepare(
     void *opaque, struct asteriskd_poll_builder *builder, struct asteriskd_deadline *deadline) {
     struct asteriskd_system_supervisor *system = opaque;
     if (system->dns.snapshot.required) {
-        int64_t dns_now = 0;
-        if (asteriskd_supervisor_runtime_clock(system, &dns_now) != 0) return -1;
-        uint64_t dns_time = asteriskd_dns_monotime();
-        uint64_t next = 0;
-        if (system->dns.pending) next = system->dns.deadline;
-        else if (system->dns.fd >= 0 && asteriskd_dns_serving(system->dns.snapshot.phase) &&
-            system->dns.network_changed && !system->dns.busy && !system->dns.rx_size) next = dns_time;
-        if (system->dns_hot_stage) {
-            if (system->dns.pending) {
-                if (!next || next > system->dns_hot_deadline) next = system->dns_hot_deadline;
-            } else if (asteriskd_supervisor_dns_waiting_for_rules(system)) {
-                // Reconcile pumps this reactor while waiting for subprocesses.
-                // Its completion makes the next prepare runnable; do not spin
-                // inside the nested pump or extend the operation's budget.
-                next = system->dns_hot_deadline;
-            } else if (system->dns_hot_stage == SYSTEM_DNS_HOT_WAIT_NETWORK ||
-                (system->dns_hot_stage == SYSTEM_DNS_HOT_RELEASE && system->dns_drain_waiting &&
-                 system->dns.drain_events)) {
-                // No periodic wakeups: only a module event (network change or
-                // release progress) or this operation's absolute timeout can
-                // advance waiting. A disarmed timeout (UINT64_MAX) adds none.
-                next = system->dns.network_changed ? dns_time :
-                    system->dns_hot_deadline == UINT64_MAX ? 0U : system->dns_hot_deadline;
-            } else if ((system->dns_hot_stage == SYSTEM_DNS_HOT_RELEASE || system->dns_hot_stage == SYSTEM_DNS_HOT_RELEASED) &&
-                (system->dns.retained || system->dns.snapshot.phase == ASTERISKD_DNS_PHASE_DRAINING)) {
-                next = dns_time + 20U; // Legacy module without release events.
-            } else next = dns_time; // Local state transition, not a periodic timer.
-        }
-        // Bounded to the stopping cycle: a resident supervisor keeps both flags
-        // until the next start, and must not wake every 20 ms while stopped.
-        if (system->cleanup_in_progress && system->service_running) next = dns_time + 20U;
-        if (next) system_runtime_min_deadline(deadline, (uint64_t)dns_now + (next > dns_time ? next - dns_time : 0U));
+        system_runtime_min_deadline(deadline, asteriskd_supervisor_dns_next_deadline(system));
         if (system->dns.fd >= 0 && system_runtime_add_source(builder, system->dns.fd,
             POLLIN | (system->dns.pending && system->dns.tx_offset < system->dns.tx_size ? POLLOUT : 0),
             ASTERISKD_POLL_DNS, 0U, system->dns.snapshot.generation) != 0) return -1;
@@ -281,54 +227,15 @@ static int system_runtime_prepare(
         asteriskd_wifi_monitor_next_deadline(&system->wifi_monitor, &wifi_deadline)) {
         system_runtime_min_deadline(deadline, wifi_deadline);
     }
-    if (system->core_spawned && !system->core_reaped) {
-        uint64_t generation = (uint64_t)system->core_process.pid;
-        if (system->core_process.owns_setup_status_fd &&
-            system_runtime_add_source(builder, system->core_process.setup_status_fd, POLLIN,
-                ASTERISKD_POLL_PROCESS_EXEC_ERROR, 0U, generation) != 0) return -1;
-        if (system->core_process.owns_stdout_fd &&
-            system_runtime_add_source(builder, system->core_process.stdout_fd, POLLIN,
-                ASTERISKD_POLL_PROCESS_STDOUT, 0U, generation) != 0) return -1;
-        if (system->core_process.owns_stderr_fd &&
-            system_runtime_add_source(builder, system->core_process.stderr_fd, POLLIN,
-                ASTERISKD_POLL_PROCESS_STDERR, 0U, generation) != 0) return -1;
-        // While stopping, the coordinator reaps in its predicate and SIGCHLD
-        // wakes the reactor; an exited child's pidfd stays readable and would spin.
-        if (system->core_process.owns_pidfd && !system->stopping_children &&
-            system_runtime_add_source(builder, system->core_process.pidfd, POLLIN,
-                ASTERISKD_POLL_PROCESS_PIDFD, 0U, generation) != 0) return -1;
-    }
-    if (system->helper_spawned && !system->helper_reaped) {
-        uint64_t generation = (uint64_t)system->helper_process.pid;
-        if (system->helper_process.owns_setup_status_fd &&
-            system_runtime_add_source(builder, system->helper_process.setup_status_fd, POLLIN,
-                ASTERISKD_POLL_PROCESS_EXEC_ERROR, 1U, generation) != 0) return -1;
-        if (system->helper_process.owns_stdout_fd &&
-            system_runtime_add_source(builder, system->helper_process.stdout_fd, POLLIN,
-                ASTERISKD_POLL_PROCESS_STDOUT, 1U, generation) != 0) return -1;
-        if (system->helper_process.owns_stderr_fd &&
-            system_runtime_add_source(builder, system->helper_process.stderr_fd, POLLIN,
-                ASTERISKD_POLL_PROCESS_STDERR, 1U, generation) != 0) return -1;
-        if (system->helper_process.owns_pidfd && !system->stopping_children &&
-            system_runtime_add_source(builder, system->helper_process.pidfd, POLLIN,
-                ASTERISKD_POLL_PROCESS_PIDFD, 1U, generation) != 0) return -1;
-    }
-    if (system->action_spawned) {
-        uint64_t generation = (uint64_t)system->action_process.pid;
-        if (system->action_process.owns_setup_status_fd &&
-            system_runtime_add_source(builder, system->action_process.setup_status_fd, POLLIN,
-                ASTERISKD_POLL_PROCESS_EXEC_ERROR, 2U, generation) != 0) return -1;
-        if (system->action_process.owns_stdout_fd &&
-            system_runtime_add_source(builder, system->action_process.stdout_fd, POLLIN,
-                ASTERISKD_POLL_PROCESS_STDOUT, 2U, generation) != 0) return -1;
-        if (system->action_process.owns_stderr_fd &&
-            system_runtime_add_source(builder, system->action_process.stderr_fd, POLLIN,
-                ASTERISKD_POLL_PROCESS_STDERR, 2U, generation) != 0) return -1;
-        if (!system->action_reaped && system->action_process.owns_pidfd &&
-            !system->stopping_children &&
-            system_runtime_add_source(builder, system->action_process.pidfd, POLLIN,
-                ASTERISKD_POLL_PROCESS_PIDFD, 2U, generation) != 0) return -1;
-    }
+    // During stop the coordinator reaps on SIGCHLD. An exited pidfd stays readable.
+    bool watch_pidfd = !system->stopping_children;
+    if (system->core_spawned && !system->core_reaped && system_add_child_sources(
+            builder, &system->core_process, SYSTEM_CHILD_CORE, watch_pidfd)) return -1;
+    if (system->helper_spawned && !system->helper_reaped && system_add_child_sources(
+            builder, &system->helper_process, SYSTEM_CHILD_HELPER, watch_pidfd)) return -1;
+    // Action pipes may still contain output after waitpid completes.
+    if (system->action_spawned && system_add_child_sources(builder, &system->action_process,
+            SYSTEM_CHILD_ACTION, watch_pidfd && !system->action_reaped)) return -1;
     if (system->control != NULL) {
         struct asteriskd_control_interest interests[ASTERISKD_CONTROL_MAX_CLIENTS + 1U];
         size_t count = asteriskd_control_server_interests(
@@ -357,7 +264,7 @@ static int system_runtime_prepare(
             ASTERISKD_POLL_TC_NETLINK, 0U,
             system->tc_netlink_sequence) != 0) return -1;
     uint64_t network_deadline = 0U;
-    if (system->ipv6_initial_sync && system->state.phase == ASTERISKD_PHASE_RUNNING) {
+    if (system->ipv6_initial_sync && asteriskd_supervisor_ipv6_sync_ready(system)) {
         system_runtime_min_deadline(deadline, 0U);
     } else if (system->network_opened &&
         asteriskd_network_next_deadline(&system->network, &network_deadline)) {
@@ -469,12 +376,12 @@ static void system_runtime_close_child_fd(int *fd, bool *owned) {
 
 static int system_runtime_dispatch_setup(struct asteriskd_system_supervisor *system,
     uint32_t slot, struct asteriskd_runtime_delta *delta) {
-    struct asteriskd_child_process *process = slot == 0U ? &system->core_process :
-        slot == 1U ? &system->helper_process : &system->action_process;
-    struct asteriskd_child_setup_stream *setup = slot == 0U ? &system->core_setup :
-        slot == 1U ? &system->helper_setup : &system->action_setup;
-    enum asteriskd_component component = slot == 0U
-        ? ASTERISKD_COMPONENT_CORE : slot == 1U
+    struct asteriskd_child_process *process = slot == SYSTEM_CHILD_CORE ? &system->core_process :
+        slot == SYSTEM_CHILD_HELPER ? &system->helper_process : &system->action_process;
+    struct asteriskd_child_setup_stream *setup = slot == SYSTEM_CHILD_CORE ? &system->core_setup :
+        slot == SYSTEM_CHILD_HELPER ? &system->helper_setup : &system->action_setup;
+    enum asteriskd_component component = slot == SYSTEM_CHILD_CORE
+        ? ASTERISKD_COMPONENT_CORE : slot == SYSTEM_CHILD_HELPER
             ? ASTERISKD_COMPONENT_HELPER : ASTERISKD_COMPONENT_RUNTIME;
     unsigned char bytes[128U];
     for (;;) {
@@ -484,7 +391,7 @@ static int system_runtime_dispatch_setup(struct asteriskd_system_supervisor *sys
         bool eof = count == 0;
         if (count < 0 || asteriskd_child_setup_stream_feed(setup,
                 bytes, count > 0 ? (size_t)count : 0U, eof) < ASTERISKD_CHILD_SETUP_PENDING) {
-            if (slot != 2U) {
+            if (slot != SYSTEM_CHILD_ACTION) {
                 asteriskd_supervisor_runtime_fatal(delta, component, "child exec setup failed");
             }
             // A finished or unreadable stream stays ready at EOF and would spin.
@@ -504,19 +411,19 @@ static int system_runtime_dispatch_setup(struct asteriskd_system_supervisor *sys
 
 static int system_runtime_dispatch_log(struct asteriskd_system_supervisor *system,
     uint32_t slot, enum asteriskd_log_stream stream, struct asteriskd_runtime_delta *delta) {
-    (void)delta;
-    struct asteriskd_child_process *process = slot == 0U ? &system->core_process :
-        slot == 1U ? &system->helper_process : &system->action_process;
+    struct asteriskd_child_process *process = slot == SYSTEM_CHILD_CORE ? &system->core_process :
+        slot == SYSTEM_CHILD_HELPER ? &system->helper_process : &system->action_process;
     int *fd = stream == ASTERISKD_LOG_STREAM_STDOUT
         ? &process->stdout_fd : &process->stderr_fd;
     bool *owned = stream == ASTERISKD_LOG_STREAM_STDOUT
         ? &process->owns_stdout_fd : &process->owns_stderr_fd;
     unsigned char bytes[4096U];
-    for (;;) {
+    // Yield to control and timers even if a child never stops writing.
+    for (unsigned reads = 0; reads < 32U; ++reads) {
         ssize_t count = read(*fd, bytes, sizeof(bytes));
         if (count < 0 && errno == EINTR) continue;
         if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
-        if (count > 0 && slot == 2U && stream == ASTERISKD_LOG_STREAM_STDOUT &&
+        if (count > 0 && slot == SYSTEM_CHILD_ACTION && stream == ASTERISKD_LOG_STREAM_STDOUT &&
             system->action_capture_stdout) {
             size_t wanted = system->action_stdout_length + (size_t)count;
             (void)asteriskd_supervisor_action_stdout_reserve(system,
@@ -529,18 +436,24 @@ static int system_runtime_dispatch_log(struct asteriskd_system_supervisor *syste
             system->action_stdout_length += copied;
             if (copied != (size_t)count) system->action_stdout_overflow = true;
         }
-        if (count > 0 && slot == 2U && stream == ASTERISKD_LOG_STREAM_STDERR) {
+        if (count > 0 && slot == SYSTEM_CHILD_ACTION && stream == ASTERISKD_LOG_STREAM_STDERR) {
             size_t available = sizeof(system->action_stderr) - system->action_stderr_length;
             size_t copied = (size_t)count < available ? (size_t)count : available;
             memcpy(&system->action_stderr[system->action_stderr_length], bytes, copied);
             system->action_stderr_length += copied;
         }
-        if (count < 0) return -1;
-        if (count == 0) {
+        if (count <= 0) {
             system_runtime_close_child_fd(fd, owned);
+            if (count < 0) {
+                if (slot == SYSTEM_CHILD_ACTION && stream == ASTERISKD_LOG_STREAM_STDOUT)
+                    system->action_stdout_overflow = true;
+                asteriskd_supervisor_runtime_fatal(delta, ASTERISKD_COMPONENT_LOG, "child pipe read failed");
+                return -1;
+            }
             return 0;
         }
     }
+    return 0;
 }
 
 static int system_runtime_dispatch(void *opaque, const struct asteriskd_poll_source *source,
@@ -552,13 +465,12 @@ static int system_runtime_dispatch(void *opaque, const struct asteriskd_poll_sou
     }
     if (source->kind >= ASTERISKD_POLL_PROCESS_EXEC_ERROR &&
         source->kind <= ASTERISKD_POLL_PROCESS_PIDFD) {
-        struct asteriskd_child_process *process = source->slot == 0U ? &system->core_process :
-            source->slot == 1U ? &system->helper_process :
-                source->slot == 2U ? &system->action_process : NULL;
-        bool active = source->slot == 0U ? system->core_spawned && !system->core_reaped :
-            source->slot == 1U ? system->helper_spawned && !system->helper_reaped :
-                source->slot == 2U && system_action_source_active_state(
-                    system->action_spawned, system->action_reaped, source->kind);
+        struct asteriskd_child_process *process = source->slot == SYSTEM_CHILD_CORE ? &system->core_process :
+            source->slot == SYSTEM_CHILD_HELPER ? &system->helper_process :
+                source->slot == SYSTEM_CHILD_ACTION ? &system->action_process : NULL;
+        bool active = source->slot == SYSTEM_CHILD_CORE ? system->core_spawned && !system->core_reaped :
+            source->slot == SYSTEM_CHILD_HELPER ? system->helper_spawned && !system->helper_reaped :
+                source->slot == SYSTEM_CHILD_ACTION && system->action_spawned;
         if (!active || !asteriskd_process_poll_source_matches(process, source)) {
             asteriskd_supervisor_runtime_fatal(delta, ASTERISKD_COMPONENT_RUNTIME,
                 "stale child poll source");
@@ -619,18 +531,13 @@ static int system_runtime_dispatch(void *opaque, const struct asteriskd_poll_sou
                 "lock screen event source lost; restart service control to reconnect");
         }
     } else if (source->kind == ASTERISKD_POLL_WIFI) {
-        if (system_service_wifi_dispatch(system) != 0) {
+        char error[128U];
+        if (asteriskd_wifi_monitor_handle(&system->wifi_monitor, error, sizeof(error)) != 0) {
             asteriskd_supervisor_runtime_fatal(delta, ASTERISKD_COMPONENT_NETWORK,
                 "WiFi event dispatch failed");
         }
     }
     system_service_take_actions(system, delta);
-    if (system->stop_requested &&
-        (delta->flags & ASTERISKD_DELTA_STOP_REQUESTED) == 0U) {
-        system->stop_requested = false;
-        delta->flags |= ASTERISKD_DELTA_STOP_REQUESTED;
-        delta->stop_reason = ASTERISKD_LIFECYCLE_REASON_CONTROL_STOP;
-    }
     return 0;
 }
 
@@ -642,9 +549,8 @@ static int system_runtime_expire(
         asteriskd_control_server_tick(system->control, (uint64_t)now) != 0) {
         asteriskd_supervisor_runtime_fatal(delta, ASTERISKD_COMPONENT_CONTROL, "control deadline failed");
     }
-    if (system->logger.opened &&
-        asteriskd_log_flush_expired(&system->logger, (uint64_t)now) != 0) {
-        asteriskd_supervisor_runtime_fatal(delta, ASTERISKD_COMPONENT_LOG, "log deadline failed");
+    if (system->logger.opened && system->logger.failed) {
+        asteriskd_supervisor_runtime_fatal(delta, ASTERISKD_COMPONENT_LOG, "log write failed");
     }
     uint64_t network_deadline = 0U;
     if (system->network_opened &&
@@ -664,6 +570,8 @@ static int system_runtime_expire(
                 if (!batch.events[i].fallback_address) system->network.full_reconcile_pending = true;
             delta->flags |= ASTERISKD_DELTA_RECONCILE_DUE;
         } else {
+            // A route-only deadline can expire while rule updates pump the reactor.
+            system->ipv6_initial_sync = true;
             asteriskd_supervisor_ipv6_fallback_sync(system);
         }
     } else if (system->ipv6_initial_sync) {
@@ -725,12 +633,6 @@ int asteriskd_supervisor_accept_pump_delta(struct asteriskd_system_supervisor *s
     return delta->flags == 0U ? 0 :
         asteriskd_runtime_accept_delta(system->runtime, delta);
 }
-
-int asteriskd_supervisor_pump_condition(struct asteriskd_system_supervisor *,
-    const struct asteriskd_deadline *, asteriskd_runtime_predicate);
-int asteriskd_supervisor_pump_condition_periodic(struct asteriskd_system_supervisor *,
-    const struct asteriskd_deadline *, uint32_t, asteriskd_runtime_predicate);
-bool asteriskd_supervisor_stop_done(void *);
 
 static int system_effect_save(
     void *opaque, const struct asteriskd_state_document *state) {
@@ -908,23 +810,20 @@ static int system_effect_start_core(
     return 0;
 }
 
-static bool system_core_readiness_done(void *opaque) {
+static bool system_readiness_done(void *opaque) {
     struct asteriskd_system_supervisor *system = opaque;
-    int64_t now = 0;
+    int64_t now;
     if (asteriskd_supervisor_runtime_clock(system, &now) != 0) {
         system->readiness_result = ASTERISKD_READINESS_IO;
         return true;
     }
-    bool stop = atomic_load_explicit(
-        &system->runtime->lifecycle.stop_was_requested, memory_order_acquire);
+    const struct asteriskd_child_identity *identity = system->readiness.role == ASTERISKD_CHILD_CORE
+        ? &system->core_identity : &system->helper_identity;
     system->readiness_result = asteriskd_readiness_poll(
-        &system->loaded_config.config, &system->readiness, &system->core_identity,
-        &system->readiness_backend, (uint64_t)now, stop);
+        &system->loaded_config.config, &system->readiness, identity, &system->readiness_backend,
+        (uint64_t)now, asteriskd_runtime_lifecycle_stop_requested(system->runtime));
     return system->readiness_result != ASTERISKD_READINESS_PENDING;
 }
-
-void asteriskd_supervisor_log_failure(struct asteriskd_system_supervisor *system,
-    enum asteriskd_component component, const char *message);
 
 static const char *system_readiness_result_name(int result) {
     switch (result) {
@@ -962,24 +861,29 @@ static void system_log_readiness_failure(struct asteriskd_system_supervisor *sys
     }
 }
 
-static int system_effect_wait_core(void *opaque) {
-    struct asteriskd_system_supervisor *system = opaque;
-    int64_t now = 0;
+static int system_wait_ready(struct asteriskd_system_supervisor *system,
+    enum asteriskd_child_role role) {
+    int64_t now;
     if (asteriskd_supervisor_runtime_clock(system, &now) != 0 ||
-        asteriskd_system_process_backends_init(&system->process_context,
-            &system->core_spec, NULL, &system->readiness_backend, &system->stop_backend) != 0 ||
-        asteriskd_readiness_init(&system->loaded_config.config, ASTERISKD_CHILD_CORE,
+        asteriskd_readiness_init(&system->loaded_config.config, role,
             (uint64_t)now, &system->readiness_backend, &system->readiness) != 0) return -1;
     struct asteriskd_deadline deadline = {
         .armed = true,
         .monotonic_milliseconds = (int64_t)system->readiness.deadline_milliseconds,
     };
+    // eBPF has no listener to probe. Child exit and stop still wake the reactor.
+    uint32_t interval = system->readiness.mode == ASTERISKD_MODE_EBPF
+        ? ASTERISKD_EBPF_SURVIVAL_MILLIS : ASTERISKD_READINESS_POLL_INTERVAL_MILLIS;
     int pumped = asteriskd_supervisor_pump_condition_periodic(system, &deadline,
-        ASTERISKD_READINESS_POLL_INTERVAL_MILLIS, system_core_readiness_done);
+        interval, system_readiness_done);
     if (pumped == 0 && system->readiness_result == ASTERISKD_READINESS_READY) return 0;
-    system_log_readiness_failure(system, ASTERISKD_CHILD_CORE, system->readiness_result);
+    system_log_readiness_failure(system, role, system->readiness_result);
     return system->readiness_result == ASTERISKD_READINESS_TIMEOUT
         ? ASTERISKD_RUNTIME_EFFECT_READINESS_TIMEOUT : -1;
+}
+
+static int system_effect_wait_core(void *opaque) {
+    return system_wait_ready(opaque, ASTERISKD_CHILD_CORE);
 }
 
 static bool system_helper_setup_done(void *opaque);
@@ -1078,50 +982,9 @@ static bool system_helper_setup_done(void *opaque) {
     return system->helper_setup.complete || system->helper_setup.fatal || system->helper_reaped;
 }
 
-static bool system_helper_readiness_done(void *opaque) {
-    struct asteriskd_system_supervisor *system = opaque;
-    int64_t now = 0;
-    if (asteriskd_supervisor_runtime_clock(system, &now) != 0) {
-        system->helper_readiness_result = ASTERISKD_READINESS_IO;
-        return true;
-    }
-    bool stop = atomic_load_explicit(
-        &system->runtime->lifecycle.stop_was_requested, memory_order_acquire);
-    system->helper_readiness_result = asteriskd_readiness_poll(
-        &system->loaded_config.config, &system->helper_readiness, &system->helper_identity,
-        &system->readiness_backend, (uint64_t)now, stop);
-    return system->helper_readiness_result != ASTERISKD_READINESS_PENDING;
-}
-
 static int system_effect_wait_helper(void *opaque) {
     struct asteriskd_system_supervisor *system = opaque;
-    int result = -1;
-    int64_t now = 0;
-    if (asteriskd_supervisor_runtime_clock(system, &now) != 0 ||
-        asteriskd_system_process_backends_init(&system->process_context,
-            &system->core_spec, &system->helper_launch.process,
-            &system->readiness_backend, &system->stop_backend) != 0 ||
-        asteriskd_readiness_init(&system->loaded_config.config, ASTERISKD_CHILD_HELPER,
-            (uint64_t)now, &system->readiness_backend, &system->helper_readiness) != 0) goto done;
-    {
-        struct asteriskd_deadline deadline = {
-            .armed = true,
-            .monotonic_milliseconds = (int64_t)system->helper_readiness.deadline_milliseconds,
-        };
-        int pumped = asteriskd_supervisor_pump_condition_periodic(system, &deadline,
-            ASTERISKD_READINESS_POLL_INTERVAL_MILLIS, system_helper_readiness_done);
-        if (pumped == 0 && system->helper_readiness_result == ASTERISKD_READINESS_READY) {
-            result = 0;
-        } else {
-            system_log_readiness_failure(
-                system, ASTERISKD_CHILD_HELPER, system->helper_readiness_result);
-            if (system->helper_readiness_result == ASTERISKD_READINESS_TIMEOUT) {
-                result = ASTERISKD_RUNTIME_EFFECT_READINESS_TIMEOUT;
-            }
-        }
-    }
-
-done:
+    int result = system_wait_ready(system, ASTERISKD_CHILD_HELPER);
     if (system->loaded_config.config.helper.type == ASTERISKD_HELPER_HEV_SOCKS5_TUNNEL &&
         asteriskd_supervisor_tun_compatibility_cleanup(system) != 0) result = -1;
     return result;
@@ -1367,8 +1230,13 @@ static int system_effect_quiesce(void *opaque) {
     system->cleanup_in_progress = true;
     system->ipv6_initial_sync = false;
     if (system->ipv6_cleanup_required) asteriskd_supervisor_ipv6_fallback_clear(system);
-    system->dns_regenerating=false;
-    system->dns_hot_stage = SYSTEM_DNS_HOT_IDLE; system->dns_hot_result = -1;
+    system->dns_regenerating = false;
+    if (system->dns.snapshot.required) {
+        system->dns_hot_stage = SYSTEM_DNS_HOT_IDLE;
+        system->dns_hot_result = -1;
+        // Resolve interrupted requests even when withdrawal needs no timer.
+        (void)asteriskd_control_server_tick(system->control, asteriskd_dns_monotime());
+    }
     if (asteriskd_supervisor_dns_withdraw(system) != 0) return -1;
     if (asteriskd_mode_core_managed(system->loaded_config.config.mode)) {
         return system_effect_stop_core(opaque);
@@ -1574,6 +1442,7 @@ static void system_runtime_cleanup_cycle(struct asteriskd_system_supervisor *sys
     asteriskd_child_process_close(&system->core_process);
     asteriskd_child_process_close(&system->helper_process);
     asteriskd_child_process_close(&system->action_process);
+    asteriskd_supervisor_action_stdout_release(system);
     if (system->core_spec_ready) asteriskd_process_spec_destroy(&system->core_spec);
     system->core_spec_ready = false;
     if (system->helper_launch_ready) {
@@ -1651,7 +1520,6 @@ static void system_runtime_cleanup(struct asteriskd_system_supervisor *system) {
     asteriskd_state_store_close(&system->store);
     if (system->logger.opened) (void)asteriskd_log_close(&system->logger);
     asteriskd_loaded_config_release(&system->loaded_config);
-    asteriskd_supervisor_action_stdout_release(system);
 }
 
 static void system_runtime_finish_control_stop(
@@ -1752,15 +1620,11 @@ static int system_runtime_run(const char *config_path, bool initial_start, bool 
         return asteriskd_control_result_exit_code(early_result->code);
     }
 
-    struct asteriskd_clock_backend clock = {
-        .local_time = system_runtime_local_time,
-        .context = &system,
-    };
     const unsigned char *secret = system.loaded_config.config.has_age_secret_key
         ? (const unsigned char *)system.loaded_config.config.age_secret_key : NULL;
     size_t secret_length = secret == NULL ? 0U : strlen((const char *)secret);
     if (asteriskd_log_open(&system.logger, system.loaded_config.config.log_path,
-            secret, secret_length, &clock, error, sizeof(error)) != 0 ||
+            secret, secret_length, NULL, error, sizeof(error)) != 0 ||
         asteriskd_state_store_init(&system.store, system.loaded_config.config.state_path,
             error, sizeof(error)) != ASTERISKD_STATE_OK) {
         (void)close(listener);
@@ -1843,7 +1707,7 @@ static int system_runtime_run(const char *config_path, bool initial_start, bool 
     }
     if ((service->enabled && service->schedule.enabled && !system.service_timer_fd_owned) ||
         (service->enabled && service->wifi.enabled && !system.wifi_monitor_opened) ||
-        system_service_timer_arm(&system) != 0) {
+        system_service_timer_arm(&system, service_now) != 0) {
         (void)close(listener);
         *has_early_result = true;
         (void)system_start_result(early_result, ASTERISKD_CONTROL_RESULT_START_FAILED,
@@ -1924,19 +1788,10 @@ static int system_runtime_run(const char *config_path, bool initial_start, bool 
             }
             if (!service->enabled) break;
             if (system.shutdown_requested) break;
-            if (system_service_reconcile_time(&system) != 0) {
-                status = 1;
-                system.shutdown_requested = true;
-            }
             continue;
         }
         if (!service->enabled) break;
-        if (system_service_reconcile_time(&system) != 0) {
-            status = 1;
-            system.shutdown_requested = true;
-            break;
-        }
-        if (system.service_start_requested) continue;
+        // timerfd retains the next occurrence across control events and service cycles.
         struct asteriskd_runtime_delta delta;
         if (asteriskd_runtime_pump_once(system.runtime, NULL, &delta) != 0 ||
             (delta.flags & ASTERISKD_DELTA_FATAL) != 0U) {

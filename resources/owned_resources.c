@@ -3,6 +3,11 @@
 
 #include "asteriskd.h"
 
+#ifdef __ANDROID__
+#include <linux/magic.h>
+#include <sys/vfs.h>
+#endif
+
 static const char *const owned_pin_paths[ASTERISKD_PIN_COUNT] = {
     [ASTERISKD_PIN_MATCHER_OUTPUT_V4] =
         "/sys/fs/bpf/asterisk/xt_output_v4",
@@ -155,6 +160,19 @@ static const struct asteriskd_owned_resource_catalog owned_resource_catalog = {
 
 const struct asteriskd_owned_resource_catalog *asteriskd_owned_resource_catalog(void) {
     return &owned_resource_catalog;
+}
+
+const char *asteriskd_b2s_cgroup_path(void) {
+    const char *root = "/sys/fs/cgroup";
+#ifdef __ANDROID__
+    // Older Android releases can expose an empty sysfs directory here
+    // and mount the actual cgroup v2 hierarchy separately for BPF.
+    struct statfs fs;
+    if ((statfs(root, &fs) != 0 || fs.f_type != CGROUP2_SUPER_MAGIC) &&
+        statfs("/dev/cg2_bpf", &fs) == 0 && fs.f_type == CGROUP2_SUPER_MAGIC)
+        return "/dev/cg2_bpf";
+#endif
+    return root;
 }
 
 const char *asteriskd_owned_pin_path(enum asteriskd_pin_id pin_id) {

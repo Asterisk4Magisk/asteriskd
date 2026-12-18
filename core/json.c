@@ -179,6 +179,15 @@ static void value_completed(struct parser_frame *frame) {
     }
 }
 
+size_t asteriskd_json_next_direct(
+    const struct asteriskd_json_document *document, size_t parent, size_t start) {
+    size_t end = document->tokens[parent].end;
+    for (size_t i = start; i < document->token_count && document->tokens[i].start < end; ++i) {
+        if (document->tokens[i].parent == parent) return i;
+    }
+    return SIZE_MAX;
+}
+
 int asteriskd_json_parse(
     const char *source,
     size_t length,

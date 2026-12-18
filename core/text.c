@@ -9,7 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Text writer for rendered child documents, bounded by ASTERISKD_MAX_JSON_SIZE. */
+/* Text writer for state and rendered child documents, bounded by ASTERISKD_MAX_JSON_SIZE. */
 
 static int text_writer_reserve(struct asteriskd_text_writer *writer, size_t additional) {
     if (writer->result != 0) return writer->result;
@@ -51,12 +51,20 @@ void asteriskd_text_writer_literal(struct asteriskd_text_writer *writer, const c
 }
 
 void asteriskd_text_writer_format(struct asteriskd_text_writer *writer, const char *format, ...) {
+    if (writer->result != 0) return;
+    size_t available = writer->capacity - writer->length;
+    char *target = available ? (char *)writer->bytes + writer->length : NULL;
     va_list arguments;
     va_start(arguments, format);
     va_list copy;
     va_copy(copy, arguments);
-    int count = vsnprintf(NULL, 0U, format, copy);
+    int count = vsnprintf(target, available, format, copy);
     va_end(copy);
+    if (count >= 0 && (size_t)count < available) {
+        va_end(arguments);
+        writer->length += (size_t)count;
+        return;
+    }
     if (count < 0 || text_writer_reserve(writer, (size_t)count) != 0) {
         va_end(arguments);
         if (count < 0) writer->result = ASTERISKD_CONFIG_INVALID;
@@ -76,6 +84,10 @@ void asteriskd_text_writer_json_string(struct asteriskd_text_writer *writer, con
     asteriskd_text_writer_literal(writer, "\"");
     const unsigned char *cursor = (const unsigned char *)value;
     while (*cursor != '\0' && writer->result == 0) {
+        const unsigned char *start = cursor;
+        while (*cursor >= 0x20U && *cursor != 0x7fU && *cursor != '"' && *cursor != '\\') ++cursor;
+        if (cursor != start) text_writer_bytes(writer, (const char *)start, (size_t)(cursor - start));
+        if (*cursor == '\0') break;
         unsigned char byte = *cursor++;
         switch (byte) {
             case '\"': asteriskd_text_writer_literal(writer, "\\\""); break;
@@ -86,8 +98,7 @@ void asteriskd_text_writer_json_string(struct asteriskd_text_writer *writer, con
             case '\r': asteriskd_text_writer_literal(writer, "\\r"); break;
             case '\t': asteriskd_text_writer_literal(writer, "\\t"); break;
             default:
-                if (byte < 0x20U) asteriskd_text_writer_format(writer, "\\u%04x", (unsigned)byte);
-                else text_writer_bytes(writer, (const char *)&byte, 1U);
+                asteriskd_text_writer_format(writer, "\\u%04x", (unsigned)byte);
                 break;
         }
     }

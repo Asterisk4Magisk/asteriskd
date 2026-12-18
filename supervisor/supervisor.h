@@ -159,7 +159,8 @@ struct asteriskd_system_supervisor {
     struct asteriskd_dns_client dns;
     uint64_t dns_hot_deadline, dns_startup_deadline;
     uint64_t dns_hot_completed_generation;
-    bool dns_regenerating, dns_drain_waiting;
+    bool dns_regenerating;
+    uint64_t dns_release_after;
     int dns_hot_stage, dns_hot_result;
     struct asteriskd_control_request dns_hot_request;
     // Keep pending cleanup across a resident supervisor's cycle reset.
@@ -187,8 +188,6 @@ struct asteriskd_system_supervisor {
     bool helper_identity_ready;
     bool helper_reaped;
     struct asteriskd_child_exit_status helper_exit;
-    struct asteriskd_readiness_tracker helper_readiness;
-    int helper_readiness_result;
     struct asteriskd_tun_compat_state tun_compatibility;
     struct asteriskd_matcher_launch matcher_launch;
     struct asteriskd_matcher_pin_plan matcher_pin_plan;
@@ -438,6 +437,7 @@ int asteriskd_supervisor_collect_local_address_set(
     int family,
     struct asteriskd_address_set *set);
 void asteriskd_supervisor_ipv6_fallback_clear(struct asteriskd_system_supervisor *);
+bool asteriskd_supervisor_ipv6_sync_ready(const struct asteriskd_system_supervisor *);
 void asteriskd_supervisor_ipv6_fallback_sync(struct asteriskd_system_supervisor *);
 int asteriskd_supervisor_capture_local_address_snapshot(
     struct asteriskd_system_supervisor *system);
@@ -471,7 +471,7 @@ int asteriskd_supervisor_dns_prepare(struct asteriskd_system_supervisor *system)
 int asteriskd_supervisor_dns_withdraw(struct asteriskd_system_supervisor *system);
 int asteriskd_supervisor_runtime_request_dns(
     void *opaque, const struct asteriskd_control_request *request, bool poll);
-bool asteriskd_supervisor_dns_waiting_for_rules(struct asteriskd_system_supervisor *system);
+uint64_t asteriskd_supervisor_dns_next_deadline(struct asteriskd_system_supervisor *system);
 int asteriskd_supervisor_dns_verify_startup(struct asteriskd_system_supervisor *system);
 int asteriskd_supervisor_dns_tick(
     struct asteriskd_system_supervisor *system, struct asteriskd_runtime_delta *delta);

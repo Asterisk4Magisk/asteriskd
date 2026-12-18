@@ -208,6 +208,9 @@ is best-effort and emits a warning when unavailable or unsuccessful. One-shot
 loading, complete pin verification, or policy-map verification failure still
 aborts startup; there is no silent fallback to non-matcher rules.
 
+BPF2SOCKS setup and cleanup use the same cgroup v2 root. Android devices
+that mount it at `/dev/cg2_bpf` instead of `/sys/fs/cgroup` use that mount.
+
 ## Lifecycle, admission, and cleanup
 
 The abstract control listener is acquired before any ROOT resource operation.
@@ -225,7 +228,8 @@ port, and the bpf2socks helper waits for its bridge port. Port checks
 search for the four-digit hexadecimal port
 marker in /proc/<child-pid>/net/tcp6, then tcp. They do not filter TCP state
 or local versus remote ports, and read failures remain pending until timeout.
-Checks run on every reactor event and at least every 20 ms.
+Readiness is probed immediately and then at 20 ms intervals until the deadline.
+Other reactor events do not repeat the probe. Stop and child exit still interrupt the wait.
 Socket ownership and process-group file descriptors are not inspected. Native TUN
 and the HEV helper wait for the named interface. BOX `ebpf` requires the core
 to survive a fixed 1000 ms window and does not wait for a shared interface.

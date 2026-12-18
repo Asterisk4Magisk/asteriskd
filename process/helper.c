@@ -90,7 +90,8 @@ static int render_bpf(const struct asteriskd_config *config, int direct_ipv4_fd,
     asteriskd_text_writer_format(&writer, ",\"bridgePort\":%u", (unsigned)bpf->bridge_port);
     asteriskd_text_writer_literal(&writer, ",\"tokenIpv4Prefix\":\"127.128.0.0/9\",\"tokenIpv6Prefix\":\"fd7a:7374:6572:6973::/64\",\"pinnedObjectDir\":");
     asteriskd_text_writer_json_string(&writer, pin_namespace);
-    asteriskd_text_writer_literal(&writer, ",\"cgroupPath\":\"/sys/fs/cgroup\"");
+    asteriskd_text_writer_literal(&writer, ",\"cgroupPath\":");
+    asteriskd_text_writer_json_string(&writer, asteriskd_b2s_cgroup_path());
     asteriskd_text_writer_format(&writer,
         ",\"workerCount\":%u,\"tcpBufferSize\":%u,\"maxTcpSessions\":%u,\"connectTimeoutMilliseconds\":%u"
         ",\"tcpIdleTimeoutMilliseconds\":%u,\"udpSocketBufferSize\":%u,\"udpBatchSize\":%u,\"maxUdpSessions\":%u"

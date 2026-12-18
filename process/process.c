@@ -514,6 +514,11 @@ static int system_identity_read_cmdline(
     (void)context;
     char path[64];
     if (system_proc_path(path, sizeof(path), pid, "cmdline") != 0) return -1;
+    // The exec status pipe can close just before /proc exposes the new argv.
+    // Retry only an empty read. The caller still verifies every argument and PID.
+    int result = system_read_proc_file(path, out, capacity, length);
+    if (result != 0 || *length != 0U) return result;
+    (void)usleep(1000U);
     return system_read_proc_file(path, out, capacity, length);
 }
 
@@ -581,6 +586,11 @@ int asteriskd_readiness_init(
         now_milliseconds > UINT64_MAX - config->readiness_timeout_milliseconds) {
         return ASTERISKD_CONFIG_INVALID;
     }
+    if (config->mode == ASTERISKD_MODE_EBPF) {
+        if (config->readiness_timeout_milliseconds < ASTERISKD_EBPF_SURVIVAL_MILLIS)
+            return ASTERISKD_CONFIG_INVALID;
+        tracker->ready_after_milliseconds = now_milliseconds + ASTERISKD_EBPF_SURVIVAL_MILLIS;
+    }
     tracker->role = role;
     tracker->mode = config->mode;
     tracker->deadline_milliseconds = now_milliseconds + config->readiness_timeout_milliseconds;
@@ -625,7 +635,7 @@ int asteriskd_readiness_poll(
             return ASTERISKD_READINESS_IO;
         }
     } else if (tracker->role == ASTERISKD_CHILD_CORE && config->mode == ASTERISKD_MODE_EBPF) {
-        ready = true;
+        ready = now_milliseconds >= tracker->ready_after_milliseconds;
     } else if (tracker->role == ASTERISKD_CHILD_HELPER && config->mode == ASTERISKD_MODE_TUN2SOCKS) {
         if (backend->interface_exists(
                 backend->context, config->helper.value.hev.tunnel_name, &ready) != 0) {

@@ -245,7 +245,7 @@ static void cron_candidate(
         candidate.tm_isdst = dst_values[index];
         epoch = mktime(&candidate);
         if (epoch == (time_t)-1 || epoch <= lower_exclusive ||
-            epoch > upper_inclusive ||
+            (find_latest && epoch > upper_inclusive) ||
             !cron_localtime(epoch, &round_trip) ||
             !cron_same_minute(
                 &round_trip, year, month, day, hour, minute)) {
@@ -277,93 +277,71 @@ static bool cron_advance_day(struct tm *day, int direction) {
     return epoch != (time_t)-1 && cron_localtime(epoch, day);
 }
 
-int asteriskd_cron_next(
-    const struct asteriskd_cron_expression *expression,
-    time_t after,
-    time_t *next) {
-    struct tm day;
-    int final_year;
-
-    if (expression == NULL || next == NULL ||
-        !cron_localtime(after, &day)) {
-        return -1;
-    }
-    final_year = day.tm_year + ASTERISKD_CRON_SEARCH_YEARS;
-    for (;;) {
-        bool found = false;
-        time_t best = 0;
-        int hour;
-        if (day.tm_year > final_year) return -1;
-        if (cron_date_matches(expression, &day)) {
-            for (hour = 0; hour <= 23; ++hour) {
-                int minute;
-                if (!cron_mask_has(
-                        expression->hours, (unsigned int)hour, 0U)) {
-                    continue;
-                }
-                for (minute = 0; minute <= 59; ++minute) {
-                    if (!cron_mask_has(
-                            expression->minutes, (unsigned int)minute, 0U)) {
-                        continue;
-                    }
-                    cron_candidate(
-                        day.tm_year, day.tm_mon, day.tm_mday, hour, minute,
-                        after, (time_t)INT64_MAX, false, &found, &best);
-                }
-            }
-        }
-        if (found) {
-            *next = best;
-            return 0;
-        }
-        if (!cron_advance_day(&day, 1)) return -1;
-    }
+// Midnight and 23:59 can themselves be ambiguous. Bracket the whole day
+// with adjacent noons so a rollback across midnight cannot look regular.
+static bool cron_regular_day(const struct tm *day, time_t *midnight) {
+    struct tm before = *day;
+    before.tm_hour = 12;
+    before.tm_min = before.tm_sec = 0;
+    before.tm_isdst = -1;
+    struct tm after = before;
+    --before.tm_mday;
+    ++after.tm_mday;
+    time_t start = mktime(&before);
+    time_t end = mktime(&after);
+    if (start == (time_t)-1 || end == (time_t)-1 ||
+        difftime(end, start) != 48 * 3600) return false;
+    *midnight = start + 12 * 3600;
+    struct tm check;
+    return cron_localtime(*midnight, &check) &&
+        cron_same_minute(&check, day->tm_year, day->tm_mon, day->tm_mday, 0, 0);
 }
 
-int asteriskd_cron_latest_between(
-    const struct asteriskd_cron_expression *expression,
-    time_t after,
-    time_t through,
-    time_t *latest) {
-    struct tm day;
-    struct tm lower_day;
-
-    if (expression == NULL || latest == NULL || through <= after ||
-        !cron_localtime(through, &day) ||
-        !cron_localtime(after, &lower_day)) {
-        return -1;
-    }
-    for (;;) {
-        bool found = false;
-        time_t best = 0;
-        int hour;
-        if (day.tm_year < lower_day.tm_year - ASTERISKD_CRON_SEARCH_YEARS) return -1;
-        if (cron_date_matches(expression, &day)) {
-            for (hour = 23; hour >= 0; --hour) {
-                int minute;
-                if (!cron_mask_has(
-                        expression->hours, (unsigned int)hour, 0U)) {
-                    continue;
-                }
-                for (minute = 59; minute >= 0; --minute) {
-                    if (!cron_mask_has(
-                            expression->minutes, (unsigned int)minute, 0U)) {
-                        continue;
-                    }
-                    cron_candidate(
-                        day.tm_year, day.tm_mon, day.tm_mday, hour, minute,
-                        after, through, true, &found, &best);
-                }
+static bool cron_search_day(const struct asteriskd_cron_expression *expression,
+    const struct tm *day, time_t after, time_t through, bool latest, time_t *best) {
+    if (!cron_date_matches(expression, day)) return false;
+    time_t midnight;
+    bool regular = cron_regular_day(day, &midnight);
+    bool found = false;
+    int step = latest ? -1 : 1;
+    for (int hour = latest ? 23 : 0; hour >= 0 && hour < 24; hour += step) {
+        if (!cron_mask_has(expression->hours, (unsigned)hour, 0U)) continue;
+        for (int minute = latest ? 59 : 0; minute >= 0 && minute < 60; minute += step) {
+            if (!cron_mask_has(expression->minutes, (unsigned)minute, 0U)) continue;
+            if (regular) {
+                time_t epoch = midnight + (hour * 60 + minute) * 60;
+                if (epoch <= after || (latest && epoch > through)) continue;
+                *best = epoch;
+                return true;
             }
+            cron_candidate(day->tm_year, day->tm_mon, day->tm_mday, hour, minute,
+                after, through, latest, &found, best);
         }
-        if (found) {
-            *latest = best;
-            return 0;
-        }
-        if (day.tm_year == lower_day.tm_year &&
-            day.tm_yday <= lower_day.tm_yday) {
-            return -1;
-        }
-        if (!cron_advance_day(&day, -1)) return -1;
     }
+    return found;
+}
+
+int asteriskd_cron_next(
+    const struct asteriskd_cron_expression *expression, time_t after, time_t *next) {
+    struct tm day;
+    if (!expression || !next || !cron_localtime(after, &day)) return -1;
+    int final_year = day.tm_year + ASTERISKD_CRON_SEARCH_YEARS;
+    do {
+        // No upper epoch bound: time_t is 32-bit on armeabi-v7a and x86.
+        if (cron_search_day(expression, &day, after, 0, false, next)) return 0;
+    } while (cron_advance_day(&day, 1) && day.tm_year <= final_year);
+    return -1;
+}
+
+int asteriskd_cron_latest_between(const struct asteriskd_cron_expression *expression,
+    time_t after, time_t through, time_t *latest) {
+    struct tm day, lower;
+    if (!expression || !latest || through <= after ||
+        !cron_localtime(through, &day) || !cron_localtime(after, &lower)) return -1;
+    do {
+        if (cron_search_day(expression, &day, after, through, true, latest)) return 0;
+        if (day.tm_year < lower.tm_year ||
+            (day.tm_year == lower.tm_year && day.tm_yday <= lower.tm_yday)) break;
+    } while (cron_advance_day(&day, -1));
+    return -1;
 }

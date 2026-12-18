@@ -1069,35 +1069,40 @@ int asteriskd_network_handle(
     }
     if (runtime->no_op) return 0;
     unsigned char buffer[65536U];
-    while (true) {
+    bool reopened = false;
+    // Count interruptions and overflows too. poll reports any remaining input.
+    for (unsigned reads = 0; reads < 128U; ++reads) {
         size_t length = 0U;
         uint32_t sender_pid = 0U;
         bool truncated = false;
         enum asteriskd_network_receive_result received = runtime->backend->receive(
             runtime->backend->context, runtime->fd, buffer, sizeof(buffer),
             &length, &sender_pid, &truncated);
-        if (received == ASTERISKD_NETWORK_RECEIVE_AGAIN) {
-            return runtime->ipv6_guard_resync
-                ? asteriskd_network_sync_ipv6_guard(runtime, error, error_size) : 0;
-        }
+        if (received == ASTERISKD_NETWORK_RECEIVE_AGAIN) break;
         if (received == ASTERISKD_NETWORK_RECEIVE_INTERRUPTED) continue;
         if (received == ASTERISKD_NETWORK_RECEIVE_ENOBUFS) {
-            if (network_note(runtime, NULL, true, now_milliseconds) != 0) break;
+            if (network_note(runtime, NULL, true, now_milliseconds) != 0) {
+                asteriskd_error_copy(error, error_size, "network event deadline overflow");
+                return ASTERISKD_CONFIG_INVALID;
+            }
             continue;
         }
         if (received == ASTERISKD_NETWORK_RECEIVE_DATA && length != 0U &&
             parse_datagram(runtime, buffer, length, sender_pid, truncated, now_milliseconds) == 0) {
             continue;
         }
-        if (received == ASTERISKD_NETWORK_RECEIVE_FATAL &&
-            network_reopen(runtime, now_milliseconds, error, error_size) == 0) {
+        // A persistent receive error must not trap the reactor in close/open.
+        if (received == ASTERISKD_NETWORK_RECEIVE_FATAL && !reopened) {
+            if (network_reopen(runtime, now_milliseconds, error, error_size) != 0)
+                return ASTERISKD_CONFIG_IO;
+            reopened = true;
             continue;
         }
         asteriskd_error_copy(error, error_size, "network receive failed");
         return ASTERISKD_CONFIG_IO;
     }
-    asteriskd_error_copy(error, error_size, "network event deadline overflow");
-    return ASTERISKD_CONFIG_INVALID;
+    return runtime->ipv6_guard_resync
+        ? asteriskd_network_sync_ipv6_guard(runtime, error, error_size) : 0;
 }
 
 static int network_reopen(

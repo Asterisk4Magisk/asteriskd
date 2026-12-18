@@ -12,7 +12,6 @@
 #include <errno.h>
 #include <limits.h>
 #include <inttypes.h>
-#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -341,119 +340,28 @@ const char *asteriskd_failure_code_name(enum asteriskd_failure_code code) {
         ? failure_names[code] : "invalid";
 }
 
-struct string_builder {
-    char *bytes;
-    size_t length;
-    size_t capacity;
-    int result;
-};
-
-static void builder_reserve(struct string_builder *builder, size_t extra) {
-    if (builder->result != ASTERISKD_STATE_OK) return;
-    if (extra > ASTERISKD_MAX_JSON_SIZE - builder->length) {
-        builder->result = ASTERISKD_STATE_INVALID;
-        return;
-    }
-    size_t needed = builder->length + extra + 1U;
-    if (needed <= builder->capacity) return;
-    size_t capacity = builder->capacity == 0U ? 1024U : builder->capacity;
-    while (capacity < needed) {
-        if (capacity > ASTERISKD_MAX_JSON_SIZE / 2U) {
-            capacity = ASTERISKD_MAX_JSON_SIZE + 1U;
-            break;
-        }
-        capacity *= 2U;
-    }
-    if (capacity > ASTERISKD_MAX_JSON_SIZE + 1U) {
-        builder->result = ASTERISKD_STATE_INVALID;
-        return;
-    }
-    char *bytes = realloc(builder->bytes, capacity);
-    if (bytes == NULL) {
-        builder->result = ASTERISKD_STATE_NO_MEMORY;
-        return;
-    }
-    builder->bytes = bytes;
-    builder->capacity = capacity;
-}
-
-static void builder_raw(struct string_builder *builder, const char *value) {
-    size_t length = strlen(value);
-    builder_reserve(builder, length);
-    if (builder->result != ASTERISKD_STATE_OK) return;
-    memcpy(builder->bytes + builder->length, value, length);
-    builder->length += length;
-    builder->bytes[builder->length] = '\0';
-}
-
-static void builder_format(struct string_builder *builder, const char *format, ...) {
-    if (builder->result != ASTERISKD_STATE_OK) return;
-    char buffer[512];
-    va_list arguments;
-    va_start(arguments, format);
-    int count = vsnprintf(buffer, sizeof(buffer), format, arguments);
-    va_end(arguments);
-    if (count < 0 || (size_t)count >= sizeof(buffer)) {
-        builder->result = ASTERISKD_STATE_INVALID;
-        return;
-    }
-    builder_reserve(builder, (size_t)count);
-    if (builder->result != ASTERISKD_STATE_OK) return;
-    memcpy(builder->bytes + builder->length, buffer, (size_t)count);
-    builder->length += (size_t)count;
-    builder->bytes[builder->length] = '\0';
-}
-
-static void builder_json_string(struct string_builder *builder, const char *value) {
-    builder_raw(builder, "\"");
-    for (const unsigned char *cursor = (const unsigned char *)value;
-         builder->result == ASTERISKD_STATE_OK && *cursor != '\0'; ++cursor) {
-        unsigned char ch = *cursor;
-        switch (ch) {
-            case '"': builder_raw(builder, "\\\""); break;
-            case '\\': builder_raw(builder, "\\\\"); break;
-            case '\b': builder_raw(builder, "\\b"); break;
-            case '\f': builder_raw(builder, "\\f"); break;
-            case '\n': builder_raw(builder, "\\n"); break;
-            case '\r': builder_raw(builder, "\\r"); break;
-            case '\t': builder_raw(builder, "\\t"); break;
-            default:
-                if (ch < 0x20U || ch == 0x7fU) builder_format(builder, "\\u%04x", (unsigned int)ch);
-                else {
-                    builder_reserve(builder, 1U);
-                    if (builder->result == ASTERISKD_STATE_OK) {
-                        builder->bytes[builder->length++] = (char)ch;
-                        builder->bytes[builder->length] = '\0';
-                    }
-                }
-                break;
-        }
-    }
-    builder_raw(builder, "\"");
-}
-
 static const char *boolean_name(bool value) { return value ? "true" : "false"; }
 
 static void serialize_child(
-    struct string_builder *builder,
+    struct asteriskd_text_writer *builder,
     bool present,
     const struct asteriskd_child_identity *child) {
     if (!present) {
-        builder_raw(builder, "null");
+        asteriskd_text_writer_literal(builder, "null");
         return;
     }
-    builder_raw(builder, "{\"role\":");
-    builder_json_string(builder, child_role_names[child->role]);
-    builder_raw(builder, ",\"type\":");
-    builder_json_string(builder, child_type_names[child->type]);
-    builder_format(builder, ",\"pid\":%d,\"processGroupId\":%d,\"startTimeTicks\":%" PRIu64
+    asteriskd_text_writer_literal(builder, "{\"role\":");
+    asteriskd_text_writer_json_string(builder, child_role_names[child->role]);
+    asteriskd_text_writer_literal(builder, ",\"type\":");
+    asteriskd_text_writer_json_string(builder, child_type_names[child->type]);
+    asteriskd_text_writer_format(builder, ",\"pid\":%d,\"processGroupId\":%d,\"startTimeTicks\":%" PRIu64
         ",\"exeDevice\":%" PRIu64 ",\"exeInode\":%" PRIu64 ",\"argv\":[",
         child->pid, child->process_group_id, child->start_time_ticks, child->exe_device, child->exe_inode);
     for (size_t index = 0U; index < child->argc; ++index) {
-        if (index != 0U) builder_raw(builder, ",");
-        builder_json_string(builder, child->argv[index]);
+        if (index != 0U) asteriskd_text_writer_literal(builder, ",");
+        asteriskd_text_writer_json_string(builder, child->argv[index]);
     }
-    builder_raw(builder, "]}");
+    asteriskd_text_writer_literal(builder, "]}");
 }
 
 static int state_serialize(
@@ -468,49 +376,59 @@ static int state_serialize(
         asteriskd_error_format(error, error_size, "invalid state document");
         return ASTERISKD_STATE_INVALID;
     }
-    struct string_builder builder = {.result = ASTERISKD_STATE_OK};
-    builder_raw(&builder, "{\"schemaVersion\":2,\"phase\":"); builder_json_string(&builder, phase_names[document->phase]);
-    builder_raw(&builder, ",\"owner\":"); builder_json_string(&builder, owner_names[document->owner]);
-    builder_raw(&builder, ",\"coreType\":"); builder_json_string(&builder, core_names[document->core_type]);
-    builder_raw(&builder, ",\"mode\":"); builder_json_string(&builder, mode_names[document->mode]);
-    builder_raw(&builder, ",\"children\":{\"core\":");
+    struct asteriskd_text_writer builder = {0};
+    asteriskd_text_writer_literal(&builder, "{\"schemaVersion\":2,\"phase\":");
+    asteriskd_text_writer_json_string(&builder, phase_names[document->phase]);
+    asteriskd_text_writer_literal(&builder, ",\"owner\":");
+    asteriskd_text_writer_json_string(&builder, owner_names[document->owner]);
+    asteriskd_text_writer_literal(&builder, ",\"coreType\":");
+    asteriskd_text_writer_json_string(&builder, core_names[document->core_type]);
+    asteriskd_text_writer_literal(&builder, ",\"mode\":");
+    asteriskd_text_writer_json_string(&builder, mode_names[document->mode]);
+    asteriskd_text_writer_literal(&builder, ",\"children\":{\"core\":");
     serialize_child(&builder, document->children.core_present, &document->children.core);
-    builder_raw(&builder, ",\"helper\":");
+    asteriskd_text_writer_literal(&builder, ",\"helper\":");
     serialize_child(&builder, document->children.helper_present, &document->children.helper);
-    builder_raw(&builder, "},\"matcher\":{\"configured\":");
-    builder_raw(&builder, boolean_name(document->matcher.configured));
-    builder_raw(&builder, ",\"active\":"); builder_raw(&builder, boolean_name(document->matcher.active));
-    builder_raw(&builder, "},\"rules\":{\"active\":"); builder_raw(&builder, boolean_name(document->rules.active));
-    builder_format(&builder, ",\"generation\":%" PRIu64 ",\"categories\":[", document->rules.generation);
+    asteriskd_text_writer_literal(&builder, "},\"matcher\":{\"configured\":");
+    asteriskd_text_writer_literal(&builder, boolean_name(document->matcher.configured));
+    asteriskd_text_writer_literal(&builder, ",\"active\":");
+    asteriskd_text_writer_literal(&builder, boolean_name(document->matcher.active));
+    asteriskd_text_writer_literal(&builder, "},\"rules\":{\"active\":");
+    asteriskd_text_writer_literal(&builder, boolean_name(document->rules.active));
+    asteriskd_text_writer_format(&builder, ",\"generation\":%" PRIu64 ",\"categories\":[", document->rules.generation);
     bool first = true;
     for (int category = 0; category < (int)ASTERISKD_RULE_CATEGORY_COUNT; ++category) {
         if ((document->rules.categories & ASTERISKD_RULE_CATEGORY_BIT(category)) == 0U) continue;
-        if (!first) builder_raw(&builder, ",");
-        builder_json_string(&builder, category_names[category]);
+        if (!first) asteriskd_text_writer_literal(&builder, ",");
+        asteriskd_text_writer_json_string(&builder, category_names[category]);
         first = false;
     }
-    builder_raw(&builder, "]},\"failure\":");
+    asteriskd_text_writer_literal(&builder, "]},\"failure\":");
     if (!document->failure.present) {
-        builder_raw(&builder, "null");
+        asteriskd_text_writer_literal(&builder, "null");
     } else {
-        builder_raw(&builder, "{\"code\":"); builder_json_string(&builder, failure_names[document->failure.code]);
-        builder_raw(&builder, ",\"component\":"); builder_json_string(&builder, component_names[document->failure.component]);
-        builder_raw(&builder, ",\"message\":"); builder_json_string(&builder, document->failure.message);
-        builder_raw(&builder, ",\"exitCode\":");
-        if (document->failure.has_exit_code) builder_format(&builder, "%d", document->failure.exit_code);
-        else builder_raw(&builder, "null");
-        builder_raw(&builder, ",\"signal\":");
-        if (document->failure.has_signal) builder_format(&builder, "%d", document->failure.signal);
-        else builder_raw(&builder, "null");
-        builder_raw(&builder, "}");
+        asteriskd_text_writer_literal(&builder, "{\"code\":");
+        asteriskd_text_writer_json_string(&builder, failure_names[document->failure.code]);
+        asteriskd_text_writer_literal(&builder, ",\"component\":");
+        asteriskd_text_writer_json_string(&builder, component_names[document->failure.component]);
+        asteriskd_text_writer_literal(&builder, ",\"message\":");
+        asteriskd_text_writer_json_string(&builder, document->failure.message);
+        asteriskd_text_writer_literal(&builder, ",\"exitCode\":");
+        if (document->failure.has_exit_code) asteriskd_text_writer_format(&builder, "%d", document->failure.exit_code);
+        else asteriskd_text_writer_literal(&builder, "null");
+        asteriskd_text_writer_literal(&builder, ",\"signal\":");
+        if (document->failure.has_signal) asteriskd_text_writer_format(&builder, "%d", document->failure.signal);
+        else asteriskd_text_writer_literal(&builder, "null");
+        asteriskd_text_writer_literal(&builder, "}");
     }
-    builder_raw(&builder, "}");
-    if (builder.result != ASTERISKD_STATE_OK) {
+    asteriskd_text_writer_literal(&builder, "}");
+    if (builder.result != 0) {
+        bool oom = builder.result == ASTERISKD_CONFIG_NO_MEMORY;
         free(builder.bytes);
-        asteriskd_error_format(error, error_size, builder.result == ASTERISKD_STATE_NO_MEMORY ? "out of memory" : "state too large");
-        return builder.result;
+        asteriskd_error_format(error, error_size, oom ? "out of memory" : "state too large");
+        return oom ? ASTERISKD_STATE_NO_MEMORY : ASTERISKD_STATE_INVALID;
     }
-    *out = builder.bytes;
+    *out = (char *)builder.bytes;
     *out_length = builder.length;
     asteriskd_error_format(error, error_size, "ok");
     return ASTERISKD_STATE_OK;

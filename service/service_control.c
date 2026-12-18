@@ -13,7 +13,7 @@ static bool wifi_identity_valid(
                 identity->ssid_length <= ASTERISKD_MAX_WIFI_SSID_BYTES));
 }
 
-static bool wifi_rule_identity_equal(
+bool asteriskd_wifi_identity_equal(
     const struct asteriskd_wifi_identity *left,
     const struct asteriskd_wifi_identity *right) {
     if (left->has_ssid != right->has_ssid ||
@@ -177,7 +177,7 @@ enum asteriskd_service_action asteriskd_service_control_on_wifi(
     } else if (connected_transition) {
         if (!wifi_identity_valid(identity)) return ASTERISKD_SERVICE_ACTION_NONE;
         duplicate = runtime->wifi_connected &&
-            wifi_rule_identity_equal(&runtime->previous_wifi, identity);
+            asteriskd_wifi_identity_equal(&runtime->previous_wifi, identity);
         runtime->wifi_connected = true;
         runtime->previous_wifi = *identity;
     } else {

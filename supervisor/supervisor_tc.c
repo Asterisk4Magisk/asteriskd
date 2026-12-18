@@ -227,6 +227,30 @@ static bool system_tc_netlink_done(void *opaque) {
     return system->tc_netlink_done;
 }
 
+static int system_tc_finish_query(
+    struct asteriskd_system_supervisor *system, enum asteriskd_rules_slot_state *state) {
+    int64_t now = 0;
+    int result = -1;
+    if (asteriskd_supervisor_runtime_clock(system, &now) == 0 &&
+        now <= INT64_MAX -
+            (int64_t)system->loaded_config.config.readiness_timeout_milliseconds) {
+        struct asteriskd_deadline deadline = {
+            .armed = true,
+            .monotonic_milliseconds = now +
+                (int64_t)system->loaded_config.config.readiness_timeout_milliseconds,
+        };
+        if (asteriskd_supervisor_pump_condition(
+                system, &deadline, system_tc_netlink_done) == 0 &&
+            system->tc_netlink_done && !system->tc_netlink_failed) {
+            *state = system->tc_netlink_query == SYSTEM_TC_NETLINK_QUERY_QDISC
+                ? system->tc_qdisc_netlink_state : system->tc_filter_netlink_state;
+            result = 0;
+        }
+    }
+    asteriskd_supervisor_tc_netlink_close(system);
+    return result;
+}
+
 int asteriskd_supervisor_expected_tc_netlink_probe(
     struct asteriskd_system_supervisor *system,
     const struct asteriskd_tc_filter_resource *resource,
@@ -266,24 +290,7 @@ int asteriskd_supervisor_expected_tc_netlink_probe(
     if (system_tc_filter_netlink_start(system, resource->interface_index,
             parent, ASTERISKD_HOTSPOT_TC_PRIORITY, ASTERISKD_ETH_PROTOCOL_ALL,
             query) != 0) return -1;
-    int64_t now = 0;
-    int result = -1;
-    if (asteriskd_supervisor_runtime_clock(system, &now) == 0 &&
-        now <= INT64_MAX -
-            (int64_t)system->loaded_config.config.readiness_timeout_milliseconds) {
-        struct asteriskd_deadline deadline = {
-            .armed = true,
-            .monotonic_milliseconds = now +
-                (int64_t)system->loaded_config.config.readiness_timeout_milliseconds,
-        };
-        if (asteriskd_supervisor_pump_condition(
-                system, &deadline, system_tc_netlink_done) == 0 &&
-            system->tc_netlink_done && !system->tc_netlink_failed) {
-            *state = system->tc_filter_netlink_state;
-            result = 0;
-        }
-    }
-    asteriskd_supervisor_tc_netlink_close(system);
+    int result = system_tc_finish_query(system, state);
     memset(&system->tc_filter_netlink_expectation, 0,
         sizeof(system->tc_filter_netlink_expectation));
     return result;
@@ -294,25 +301,7 @@ static int system_qdisc_netlink_probe(
     enum asteriskd_rules_slot_state *state) {
     if (state == NULL || system_tc_qdisc_netlink_start(
             system, interface_index) != 0) return -1;
-    int64_t now = 0;
-    int result = -1;
-    if (asteriskd_supervisor_runtime_clock(system, &now) == 0 &&
-        now <= INT64_MAX -
-            (int64_t)system->loaded_config.config.readiness_timeout_milliseconds) {
-        struct asteriskd_deadline deadline = {
-            .armed = true,
-            .monotonic_milliseconds = now +
-                (int64_t)system->loaded_config.config.readiness_timeout_milliseconds,
-        };
-        if (asteriskd_supervisor_pump_condition(
-                system, &deadline, system_tc_netlink_done) == 0 &&
-            system->tc_netlink_done && !system->tc_netlink_failed) {
-            *state = system->tc_qdisc_netlink_state;
-            result = 0;
-        }
-    }
-    asteriskd_supervisor_tc_netlink_close(system);
-    return result;
+    return system_tc_finish_query(system, state);
 }
 
 static enum asteriskd_pin_id system_tc_pin_id(enum asteriskd_program_id program_id) {

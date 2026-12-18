@@ -83,51 +83,6 @@ static bool token_equals(
     return copy_string(document, token_index, decoded, sizeof(decoded)) == 0 && strcmp(decoded, value) == 0;
 }
 
-static size_t next_direct(
-    const struct asteriskd_json_document *document,
-    size_t parent,
-    size_t start) {
-    for (size_t index = start; index < document->token_count; ++index) {
-        if (document->tokens[index].parent == parent) return index;
-    }
-    return TOKEN_NONE;
-}
-
-static int object_fields(
-    const struct asteriskd_json_document *document,
-    size_t object,
-    const char *const *names,
-    size_t name_count,
-    size_t *values) {
-    if (document->tokens[object].type != ASTERISKD_JSON_OBJECT || name_count > 64U) return -1;
-    for (size_t index = 0U; index < name_count; ++index) values[index] = TOKEN_NONE;
-    size_t cursor = object + 1U;
-    size_t pairs = 0U;
-    while (true) {
-        size_t key = next_direct(document, object, cursor);
-        if (key == TOKEN_NONE) break;
-        size_t value = next_direct(document, object, key + 1U);
-        if (value == TOKEN_NONE || document->tokens[key].type != ASTERISKD_JSON_STRING) return -1;
-        size_t field = TOKEN_NONE;
-        for (size_t index = 0U; index < name_count; ++index) {
-            if (token_equals(document, key, names[index])) {
-                field = index;
-                break;
-            }
-        }
-        if (field == TOKEN_NONE || values[field] != TOKEN_NONE) return -1;
-        values[field] = value;
-        ++pairs;
-        cursor = value + 1U;
-    }
-    if (pairs != name_count || document->tokens[object].child_count != name_count) return -1;
-    return 0;
-}
-
-/*
- * Like object_fields(), but the last name_count - required_count names may be absent.
- * Used for optional root members added after the original closed schema.
- */
 static int object_fields_optional(
     const struct asteriskd_json_document *document,
     size_t object,
@@ -141,9 +96,9 @@ static int object_fields_optional(
     size_t cursor = object + 1U;
     size_t pairs = 0U;
     while (true) {
-        size_t key = next_direct(document, object, cursor);
+        size_t key = asteriskd_json_next_direct(document, object, cursor);
         if (key == TOKEN_NONE) break;
-        size_t value = next_direct(document, object, key + 1U);
+        size_t value = asteriskd_json_next_direct(document, object, key + 1U);
         if (value == TOKEN_NONE || document->tokens[key].type != ASTERISKD_JSON_STRING) return -1;
         size_t field = TOKEN_NONE;
         for (size_t index = 0U; index < name_count; ++index) {
@@ -164,6 +119,11 @@ static int object_fields_optional(
     return 0;
 }
 
+static int object_fields(const struct asteriskd_json_document *document, size_t object,
+    const char *const *names, size_t name_count, size_t *values) {
+    return object_fields_optional(document, object, names, name_count, name_count, values);
+}
+
 static int find_field(
     const struct asteriskd_json_document *document,
     size_t object,
@@ -171,9 +131,9 @@ static int find_field(
     size_t *out) {
     size_t cursor = object + 1U;
     while (true) {
-        size_t key = next_direct(document, object, cursor);
+        size_t key = asteriskd_json_next_direct(document, object, cursor);
         if (key == TOKEN_NONE) return -1;
-        size_t value = next_direct(document, object, key + 1U);
+        size_t value = asteriskd_json_next_direct(document, object, key + 1U);
         if (value == TOKEN_NONE) return -1;
         if (token_equals(document, key, name)) {
             *out = value;
@@ -334,7 +294,7 @@ static int parse_string_array(
     *count = 0U;
     size_t cursor = array + 1U;
     while (true) {
-        size_t token = next_direct(document, array, cursor);
+        size_t token = asteriskd_json_next_direct(document, array, cursor);
         if (token == TOKEN_NONE) break;
         char *destination = out + *count * stride;
         if (copy_string(document, token, destination, stride) != 0 ||
@@ -469,7 +429,7 @@ static int parse_uid_array(
     if (*out == NULL) return ASTERISKD_CONFIG_NO_MEMORY;
     size_t cursor = array + 1U;
     for (size_t index = 0U; index < *count; ++index) {
-        size_t token = next_direct(document, array, cursor);
+        size_t token = asteriskd_json_next_direct(document, array, cursor);
         if (token == TOKEN_NONE || parse_u32(document, token, &(*out)[index]) != 0 ||
             (*out)[index] > INT32_MAX || (index > 0U && (*out)[index] <= (*out)[index - 1U])) return -1;
         cursor = token + 1U;
@@ -674,7 +634,7 @@ static int parse_wifi_ssids(
     cursor = array + 1U;
     while (rule->ssid_count < document->tokens[array].child_count) {
         char decoded[ASTERISKD_MAX_WIFI_SSID_BYTES + 1U];
-        size_t token = next_direct(document, array, cursor);
+        size_t token = asteriskd_json_next_direct(document, array, cursor);
         size_t length;
         size_t previous;
         if (token == TOKEN_NONE ||
@@ -738,7 +698,7 @@ static int parse_wifi_bssids(
     cursor = array + 1U;
     while (rule->bssid_count < document->tokens[array].child_count) {
         char decoded[18U];
-        size_t token = next_direct(document, array, cursor);
+        size_t token = asteriskd_json_next_direct(document, array, cursor);
         size_t previous;
         if (token == TOKEN_NONE ||
             copy_string(document, token, decoded, sizeof(decoded)) != 0 ||
@@ -1046,7 +1006,8 @@ static int parse_helper(
 }
 
 static int validate_cross_fields(struct asteriskd_config *config) {
-    if (config->mode == ASTERISKD_MODE_EBPF && config->readiness_timeout_milliseconds < 1000U) return -1;
+    if (config->mode == ASTERISKD_MODE_EBPF &&
+        config->readiness_timeout_milliseconds < ASTERISKD_EBPF_SURVIVAL_MILLIS) return -1;
     if (config->core_type != ASTERISKD_CORE_MIHOMO && config->has_age_secret_key) return -1;
     if (config->enable_ipv6 && config->disable_system_ipv6) return -1;
     if (config->enable_fake_dns) {

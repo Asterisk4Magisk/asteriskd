@@ -35,7 +35,6 @@ static const char *const event_names[] = {
     "state-saved", "state-invalid", "network-changed", "capability-adjusted",
     "io-error", "diagnostic",
 };
-static const char *const stream_names[] = {"stdout", "stderr"};
 
 static const char *core_start_failure_stage_name(
     enum asteriskd_core_start_failure_stage stage) {
@@ -208,14 +207,13 @@ static void builder_json_bytes(
 static int redact_bytes(
     const unsigned char *bytes,
     size_t length,
-    size_t visible_length,
     const unsigned char *secret,
     size_t secret_length,
     unsigned char **out,
     size_t *out_length) {
     *out = NULL;
     *out_length = 0U;
-    if (visible_length > length || length > LOG_MAX_SERIALIZED) return ASTERISKD_LOG_INVALID;
+    if (length > LOG_MAX_SERIALIZED) return ASTERISKD_LOG_INVALID;
     bool *redacted = NULL;
     if (length != 0U) {
         redacted = calloc(length, sizeof(*redacted));
@@ -231,7 +229,7 @@ static int redact_bytes(
     size_t plain_count = 0U;
     size_t redacted_runs = 0U;
     size_t index = 0U;
-    while (index < visible_length) {
+    while (index < length) {
         if (!redacted[index]) {
             ++plain_count;
             ++index;
@@ -254,7 +252,7 @@ static int redact_bytes(
     }
     size_t output = 0U;
     index = 0U;
-    while (index < visible_length) {
+    while (index < length) {
         if (!redacted[index]) {
             result[output++] = bytes[index++];
             continue;
@@ -695,39 +693,20 @@ static int write_log_object(
     enum asteriskd_log_level level,
     enum asteriskd_component component,
     enum asteriskd_log_event event,
-    bool has_stream,
-    enum asteriskd_log_stream stream,
-    const unsigned char *message,
-    size_t message_length,
-    size_t visible_message_length,
-    bool truncated) {
-    if (logger == NULL || !logger->opened || logger->failed || level < 0 || level >= ASTERISKD_LOG_LEVEL_COUNT ||
-        component < 0 || component >= ASTERISKD_COMPONENT_COUNT || event < 0 || event >= ASTERISKD_LOG_EVENT_COUNT ||
-        (has_stream && (stream < 0 || stream >= ASTERISKD_LOG_STREAM_COUNT)) ||
-        visible_message_length > message_length ||
-        (message_length != 0U && message == NULL)) return logger != NULL && logger->failed ? ASTERISKD_LOG_IO : ASTERISKD_LOG_INVALID;
+    const unsigned char *message, size_t message_length) {
+    if (!logger || !logger->opened || level < 0 || level >= ASTERISKD_LOG_LEVEL_COUNT ||
+        component < 0 || component >= ASTERISKD_COMPONENT_COUNT ||
+        event < 0 || event >= ASTERISKD_LOG_EVENT_COUNT || message_length > LOG_MAX_SERIALIZED)
+        return ASTERISKD_LOG_INVALID;
+    if (logger->failed) return ASTERISKD_LOG_IO;
     unsigned char *redacted = NULL;
-    size_t redacted_length = 0U;
-    int result = redact_bytes(
-        message, message_length, visible_message_length,
-        logger->age_secret, logger->age_secret_length,
-        &redacted, &redacted_length);
-    if (result != ASTERISKD_LOG_OK) return result;
-    if (truncated) {
-        static const unsigned char marker[] = "[truncated]";
-        size_t marker_length = sizeof(marker) - 1U;
-        if (redacted_length > LOG_MAX_SERIALIZED - marker_length) {
-            free(redacted);
-            return ASTERISKD_LOG_INVALID;
-        }
-        unsigned char *grown = realloc(redacted, redacted_length + marker_length);
-        if (grown == NULL) {
-            free(redacted);
-            return ASTERISKD_LOG_NO_MEMORY;
-        }
-        redacted = grown;
-        memcpy(redacted + redacted_length, marker, marker_length);
-        redacted_length += marker_length;
+    if (logger->age_secret_length && logger->age_secret_length <= message_length) {
+        size_t length;
+        int result = redact_bytes(message, message_length, logger->age_secret,
+            logger->age_secret_length, &redacted, &length);
+        if (result != ASTERISKD_LOG_OK) return result;
+        message = redacted;
+        message_length = length;
     }
     struct asteriskd_local_time now;
     if (logger->clock.local_time(logger->clock.context, &now) != 0 || !local_time_valid(&now)) {
@@ -744,20 +723,15 @@ static int write_log_object(
         "\"component\":\"%s\",\"event\":\"%s\",\"stream\":",
         now.year, now.month, now.day, now.hour, now.minute, now.second, now.millisecond,
         sign, magnitude / 60U, magnitude % 60U, level_names[level], component_names[component], event_names[event]);
-    if (has_stream) {
-        builder_format(&builder, "\"%s\"", stream_names[stream]);
-    } else {
-        builder_raw(&builder, "null");
-    }
-    builder_raw(&builder, ",\"message\":");
-    builder_json_bytes(&builder, redacted, redacted_length);
-    builder_format(&builder, ",\"truncated\":%s}\n", truncated ? "true" : "false");
+    builder_raw(&builder, "null,\"message\":");
+    builder_json_bytes(&builder, message, message_length);
+    builder_raw(&builder, ",\"truncated\":false}\n");
     free(redacted);
     if (builder.result != ASTERISKD_LOG_OK) {
         free(builder.bytes);
         return builder.result;
     }
-    result = logger_write_all(logger, builder.bytes, builder.length);
+    int result = logger_write_all(logger, builder.bytes, builder.length);
     free(builder.bytes);
     return result;
 }
@@ -769,10 +743,8 @@ int asteriskd_log_line(
     enum asteriskd_log_event event,
     const char *message) {
     if (message == NULL) return ASTERISKD_LOG_INVALID;
-    size_t message_length = strlen(message);
-    return write_log_object(
-        logger, level, component, event, false, ASTERISKD_LOG_STREAM_STDOUT,
-        (const unsigned char *)message, message_length, message_length, false);
+    return write_log_object(logger, level, component, event,
+        (const unsigned char *)message, strlen(message));
 }
 
 #ifndef _WIN32
@@ -819,15 +791,6 @@ static int diagnostic_stderr(void *context, const char *bytes, size_t length) {
 void asteriskd_log_stderr(enum asteriskd_log_level level,
     enum asteriskd_component component, const char *message) {
     asteriskd_log_diagnostic(level, component, message, diagnostic_stderr, NULL);
-}
-
-/* Reports a failed logger to the reactor deadline path. */
-int asteriskd_log_flush_expired(struct asteriskd_logger *logger, uint64_t now_milliseconds) {
-    (void)now_milliseconds;
-    if (logger == NULL || !logger->opened || logger->failed) {
-        return logger != NULL && logger->failed ? ASTERISKD_LOG_IO : ASTERISKD_LOG_INVALID;
-    }
-    return ASTERISKD_LOG_OK;
 }
 
 int asteriskd_log_close(struct asteriskd_logger *logger) {

@@ -353,14 +353,6 @@ static int wifi_query_association(uint16_t family_id, bool *connected,
     return result;
 }
 
-static bool wifi_identity_equal(const struct asteriskd_wifi_identity *left,
-    const struct asteriskd_wifi_identity *right) {
-    if (left->has_ssid != right->has_ssid || left->has_bssid != right->has_bssid) return false;
-    if (left->has_ssid && (left->ssid_length != right->ssid_length ||
-        memcmp(left->ssid, right->ssid, left->ssid_length) != 0)) return false;
-    return !left->has_bssid || memcmp(left->bssid, right->bssid, sizeof(left->bssid)) == 0;
-}
-
 static int wifi_monotonic_milliseconds(uint64_t *value) {
     struct timespec now;
     if (value == NULL || clock_gettime(CLOCK_MONOTONIC, &now) != 0 || now.tv_sec < 0) return -1;
@@ -445,12 +437,9 @@ static bool wifi_association_error_transient(int error) {
         error == ETIMEDOUT || error == ENOBUFS || error == EBUSY;
 }
 
-int asteriskd_wifi_monitor_handle(struct asteriskd_wifi_monitor *monitor,
-    enum asteriskd_wifi_transition *transition, struct asteriskd_wifi_identity *identity,
-    bool *has_transition, char *error, size_t error_size) {
-    if (has_transition != NULL) *has_transition = false;
-    if (monitor == NULL || !monitor->opened || transition == NULL || identity == NULL ||
-        has_transition == NULL) return -1;
+int asteriskd_wifi_monitor_handle(
+    struct asteriskd_wifi_monitor *monitor, char *error, size_t error_size) {
+    if (monitor == NULL || !monitor->opened) return -1;
     unsigned char bytes[WIFI_NETLINK_BUFFER_SIZE];
     bool relevant = false;
     bool integrity_lost = false;
@@ -515,6 +504,8 @@ int asteriskd_wifi_monitor_take_reconcile(struct asteriskd_wifi_monitor *monitor
     if (monitor == NULL || !monitor->opened || transition == NULL || identity == NULL ||
         has_transition == NULL) return -1;
     if (!monitor->debounce_armed || now < monitor->debounce_deadline_milliseconds) return 0;
+    // Consume this deadline even on a terminal error. Only a retry may rearm it.
+    monitor->debounce_armed = false;
     bool connected = false;
     struct asteriskd_wifi_identity current;
     if (wifi_query_association(monitor->family_id, &connected, &current) != 0) {
@@ -535,7 +526,6 @@ int asteriskd_wifi_monitor_take_reconcile(struct asteriskd_wifi_monitor *monitor
     }
     monitor->association_retry_count = 0U;
     bool lost = monitor->integrity_lost;
-    monitor->debounce_armed = false;
     monitor->integrity_lost = false;
     if (lost) {
         monitor->baseline_connected = connected;
@@ -556,7 +546,7 @@ int asteriskd_wifi_monitor_take_reconcile(struct asteriskd_wifi_monitor *monitor
         *identity = monitor->baseline_identity;
         *has_transition = true;
     } else if (monitor->baseline_connected && connected &&
-        !wifi_identity_equal(&monitor->baseline_identity, &current)) {
+        !asteriskd_wifi_identity_equal(&monitor->baseline_identity, &current)) {
         *transition = ASTERISKD_WIFI_TRANSITION_ROAMED;
         *identity = current;
         *has_transition = true;
@@ -594,15 +584,11 @@ int asteriskd_wifi_monitor_baseline(const struct asteriskd_wifi_monitor *monitor
     (void)identity;
     return -1;
 }
-int asteriskd_wifi_monitor_handle(struct asteriskd_wifi_monitor *monitor,
-    enum asteriskd_wifi_transition *transition, struct asteriskd_wifi_identity *identity,
-    bool *has_transition, char *error, size_t error_size) {
+int asteriskd_wifi_monitor_handle(
+    struct asteriskd_wifi_monitor *monitor, char *error, size_t error_size) {
     (void)monitor;
-    (void)transition;
-    (void)identity;
     (void)error;
     (void)error_size;
-    if (has_transition != NULL) *has_transition = false;
     return -1;
 }
 bool asteriskd_wifi_monitor_next_deadline(

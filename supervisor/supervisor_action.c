@@ -94,35 +94,56 @@ static bool system_action_io_drained_done(void *opaque) {
         system->action_process.owns_stderr_fd);
 }
 
-int asteriskd_supervisor_pump_condition(struct asteriskd_system_supervisor *system,
-    const struct asteriskd_deadline *deadline, asteriskd_runtime_predicate predicate) {
+static bool system_action_cancelled(struct asteriskd_system_supervisor *system) {
+    return asteriskd_supervisor_action_should_cancel(atomic_load_explicit(
+        &system->runtime->lifecycle.stop_was_requested, memory_order_acquire),
+        system->cleanup_in_progress);
+}
+
+static int system_pump_condition(struct asteriskd_system_supervisor *system,
+    const struct asteriskd_deadline *deadline, uint32_t interval,
+    asteriskd_runtime_predicate predicate, bool cancellable) {
+    if (deadline == NULL || !deadline->armed || predicate == NULL) return -1;
+    struct asteriskd_deadline next = {.armed = true};
     for (;;) {
-        if (predicate(system)) return 0;
-        int64_t now = 0;
-        if (asteriskd_supervisor_runtime_clock(system, &now) != 0 ||
-            now >= deadline->monotonic_milliseconds) return -1;
+        if (cancellable && system_action_cancelled(system)) return -1;
+        int64_t now;
+        if (asteriskd_supervisor_runtime_clock(system, &now) != 0) return -1;
+        // Unrelated client and netlink events must not trigger more /proc or
+        // BPF probes. A child exit or stop still interrupts readiness immediately.
+        if (!interval || now >= next.monotonic_milliseconds ||
+            asteriskd_runtime_lifecycle_stop_requested(system->runtime)) {
+            if (predicate(system)) return 0;
+            if (now >= deadline->monotonic_milliseconds) return -1;
+            next = *deadline;
+            if (interval) {
+                if (asteriskd_runtime_lifecycle_stop_requested(system->runtime) ||
+                    asteriskd_supervisor_runtime_clock(system, &now) != 0 ||
+                    system_periodic_deadline(now, deadline->monotonic_milliseconds,
+                        interval, &next.monotonic_milliseconds) != 0) return -1;
+            }
+        }
         struct asteriskd_runtime_delta delta;
-        if (asteriskd_runtime_pump_once(system->runtime, deadline, &delta) != 0) return -1;
-        if (asteriskd_supervisor_accept_pump_delta(system, &delta) != 0) return -1;
+        if (asteriskd_runtime_pump_once(system->runtime, &next, &delta) != 0 ||
+            asteriskd_supervisor_accept_pump_delta(system, &delta) != 0) return -1;
     }
+}
+
+// Reaping a cancelled command must keep waiting even after a stop request.
+static int system_action_wait(struct asteriskd_system_supervisor *system,
+    const struct asteriskd_deadline *deadline, asteriskd_runtime_predicate predicate) {
+    return system_pump_condition(system, deadline, 0U, predicate, true);
 }
 
 int asteriskd_supervisor_pump_condition_periodic(struct asteriskd_system_supervisor *system,
     const struct asteriskd_deadline *deadline, uint32_t interval,
     asteriskd_runtime_predicate predicate) {
-    if (deadline == NULL || !deadline->armed || predicate == NULL) return -1;
-    for (;;) {
-        if (predicate(system)) return 0;
-        int64_t now = 0;
-        if (asteriskd_supervisor_runtime_clock(system, &now) != 0 ||
-            now >= deadline->monotonic_milliseconds) return -1;
-        struct asteriskd_deadline iteration = {.armed = true};
-        if (system_periodic_deadline(now, deadline->monotonic_milliseconds,
-                interval, &iteration.monotonic_milliseconds) != 0) return -1;
-        struct asteriskd_runtime_delta delta;
-        if (asteriskd_runtime_pump_once(system->runtime, &iteration, &delta) != 0) return -1;
-        if (asteriskd_supervisor_accept_pump_delta(system, &delta) != 0) return -1;
-    }
+    return system_pump_condition(system, deadline, interval, predicate, false);
+}
+
+int asteriskd_supervisor_pump_condition(struct asteriskd_system_supervisor *system,
+    const struct asteriskd_deadline *deadline, asteriskd_runtime_predicate predicate) {
+    return system_pump_condition(system, deadline, 0U, predicate, false);
 }
 
 /* Wait for a started stop coordinator. Wake at the TERM grace deadline so
@@ -313,13 +334,6 @@ int asteriskd_supervisor_action_run_spec(struct asteriskd_system_supervisor *sys
     }
     char error[128U] = {0};
     const char *failure_phase = "spawn";
-    memset(&system->action_process, 0, sizeof(system->action_process));
-    system->action_process.pid = -1;
-    system->action_process.process_group_id = -1;
-    system->action_process.pidfd = -1;
-    system->action_process.stdout_fd = -1;
-    system->action_process.stderr_fd = -1;
-    system->action_process.setup_status_fd = -1;
     memset(&system->action_exit, 0, sizeof(system->action_exit));
     system->action_reaped = false;
     system->action_identity_ready = false;
@@ -351,7 +365,7 @@ int asteriskd_supervisor_action_run_spec(struct asteriskd_system_supervisor *sys
             (int64_t)system->loaded_config.config.readiness_timeout_milliseconds,
     };
     failure_phase = "setup-wait";
-    if (asteriskd_supervisor_pump_condition(system, &setup_deadline, system_action_setup_done) != 0) goto failed;
+    if (system_action_wait(system, &setup_deadline, system_action_setup_done) != 0) goto failed;
     int completed_exit = -1;
     failure_phase = "setup-result";
     int post_setup = system_action_post_setup(
@@ -372,9 +386,7 @@ int asteriskd_supervisor_action_run_spec(struct asteriskd_system_supervisor *sys
         if (post_identity != ASTERISKD_CONFIG_NOT_READY ||
             asteriskd_supervisor_runtime_clock(system, &now) != 0 ||
             !system_action_identity_wait_can_retry(
-                asteriskd_supervisor_action_should_cancel(atomic_load_explicit(
-                    &system->runtime->lifecycle.stop_was_requested,
-                    memory_order_acquire), system->cleanup_in_progress),
+                system_action_cancelled(system),
                 now, setup_deadline.monotonic_milliseconds)) goto failed;
         struct asteriskd_deadline retry_deadline = {
             .armed = true,
@@ -400,18 +412,12 @@ int asteriskd_supervisor_action_run_spec(struct asteriskd_system_supervisor *sys
         .armed = true,
         .monotonic_milliseconds = now + INT64_C(110000),
     };
-    failure_phase = "cancelled";
-    if (asteriskd_supervisor_action_should_cancel(atomic_load_explicit(
-            &system->runtime->lifecycle.stop_was_requested,
-            memory_order_acquire), system->cleanup_in_progress)) {
-        goto failed;
-    }
     failure_phase = "exit-wait";
-    if (asteriskd_supervisor_pump_condition(system, &exit_deadline, system_action_exit_done) != 0 ||
+    if (system_action_wait(system, &exit_deadline, system_action_exit_done) != 0 ||
         !system->action_reaped || !system->action_exit.has_exit_code ||
         system->action_exit.has_signal) goto failed;
     failure_phase = "exit-drain";
-    if (asteriskd_supervisor_pump_condition(
+    if (system_action_wait(
             system, &exit_deadline, system_action_io_drained_done) != 0) goto failed;
     *exit_status = system->action_exit.exit_code;
     asteriskd_child_process_close(&system->action_process);
@@ -421,7 +427,7 @@ int asteriskd_supervisor_action_run_spec(struct asteriskd_system_supervisor *sys
 
 early_exit:
     failure_phase = "early-exit-drain";
-    if (asteriskd_supervisor_pump_condition(
+    if (system_action_wait(
             system, &setup_deadline, system_action_io_drained_done) != 0) goto failed;
     *exit_status = completed_exit;
     asteriskd_child_process_close(&system->action_process);

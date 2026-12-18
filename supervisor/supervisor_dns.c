@@ -295,6 +295,7 @@ int asteriskd_supervisor_runtime_request_dns(
     system->dns_regenerating = false;
     system->dns_hot_request = *request;
     system->dns_hot_result = 0;
+    system->dns_release_after = 0;
     system->dns_hot_stage = resume ? SYSTEM_DNS_HOT_HELLO : SYSTEM_DNS_HOT_DEACTIVATE;
     system->dns_hot_deadline = asteriskd_dns_monotime() + SYSTEM_DNS_TRANSITION_BUDGET_MILLIS;
     system->dns.busy = true;
@@ -314,11 +315,31 @@ static bool system_dns_consumers_live(struct asteriskd_system_supervisor *system
 static bool system_dns_consumers_current(struct asteriskd_system_supervisor *system) {
     return system->rules_verified && system_dns_consumers_live(system);
 }
-bool asteriskd_supervisor_dns_waiting_for_rules(struct asteriskd_system_supervisor *system) {
+static bool system_dns_waiting_for_rules(struct asteriskd_system_supervisor *system) {
     return (system->dns_hot_stage == SYSTEM_DNS_HOT_HELLO ||
                system->dns_hot_stage == SYSTEM_DNS_HOT_ACTIVATE) &&
         system->rules_reconciling && !system->rules_verified && system_dns_consumers_live(system);
 }
+// Absolute CLOCK_MONOTONIC milliseconds. UINT64_MAX leaves the reactor
+// asleep until an event, zero advances a runnable local transition.
+uint64_t asteriskd_supervisor_dns_next_deadline(struct asteriskd_system_supervisor *system) {
+    const struct asteriskd_dns_client *dns = &system->dns;
+    uint64_t limit = system->dns_hot_stage ? system->dns_hot_deadline : UINT64_MAX;
+    if (dns->pending) return dns->deadline < limit ? dns->deadline : limit;
+    if (!system->dns_hot_stage) {
+        return dns->fd >= 0 && asteriskd_dns_serving(dns->snapshot.phase) &&
+                dns->network_changed && !dns->busy && !dns->rx_size ? 0 : UINT64_MAX;
+    }
+    // Rule installation can pump the same reactor while waiting for children.
+    if (system_dns_waiting_for_rules(system)) return limit;
+    if (!dns->network_changed) {
+        if (system->dns_hot_stage == SYSTEM_DNS_HOT_WAIT_NETWORK) return limit;
+        if (system->dns_hot_stage == SYSTEM_DNS_HOT_RELEASE && system->dns_release_after)
+            return system->dns_release_after < limit ? system->dns_release_after : limit;
+    }
+    return 0;
+}
+
 static int system_dns_complete(
     struct asteriskd_system_supervisor *system, int result, uint64_t now) {
     system->dns_hot_stage = SYSTEM_DNS_HOT_IDLE;
@@ -379,7 +400,7 @@ int asteriskd_supervisor_dns_tick(
         system->state.phase == ASTERISKD_PHASE_RUNNING) {
         system->dns.topology_changed = false;
         system->dns_regenerating = true;
-        system->dns_drain_waiting = false;
+        system->dns_release_after = 0;
         memset(&system->dns_hot_request, 0, sizeof(system->dns_hot_request));
         system->dns_hot_completed_generation = 0;
         system->dns_hot_stage = SYSTEM_DNS_HOT_RELEASE;
@@ -393,7 +414,7 @@ int asteriskd_supervisor_dns_tick(
     if (system->dns.topology_changed && system->dns_hot_stage == SYSTEM_DNS_HOT_ACTIVATED) {
         system->dns.topology_changed = false;
         system->dns_hot_stage = SYSTEM_DNS_HOT_RELEASE;
-        system->dns_drain_waiting = false;
+        system->dns_release_after = 0;
     }
     if (system->dns_hot_stage) {
         if (now >= system->dns_hot_deadline && !system->dns_regenerating &&
@@ -441,12 +462,11 @@ int asteriskd_supervisor_dns_tick(
                 goto hot_failed;
             system->dns_hot_stage = SYSTEM_DNS_HOT_RELEASE;
         } else if (stage == SYSTEM_DNS_HOT_RELEASE) {
-            if (system->dns_drain_waiting && system->dns.drain_events) {
-                // RELEASE answered DRAINING; the module reports completion.
-                if (!system->dns.network_changed) return 0;
+            if (system->dns_release_after) {
+                if (!system->dns.network_changed && now < system->dns_release_after) return 0;
                 system->dns.network_changed = false;
             }
-            system->dns_drain_waiting = false;
+            system->dns_release_after = 0;
             if (asteriskd_dns_command(&system->dns, ASTERISKD_DNS_OP_RELEASE, NULL, now) != 0)
                 goto hot_failed;
             system->dns_hot_stage = SYSTEM_DNS_HOT_RELEASED;
@@ -454,7 +474,8 @@ int asteriskd_supervisor_dns_tick(
             if (system->dns.retained ||
                 system->dns.snapshot.phase == ASTERISKD_DNS_PHASE_DRAINING) {
                 system->dns_hot_stage = SYSTEM_DNS_HOT_RELEASE;
-                system->dns_drain_waiting = true;
+                system->dns_release_after = system->dns.drain_events ? UINT64_MAX
+                    : now + SYSTEM_DNS_LEGACY_RELEASE_RETRY_MILLIS;
                 return 0;
             }
             system->dns.suspended = true;
@@ -468,7 +489,7 @@ int asteriskd_supervisor_dns_tick(
             else
                 return system_dns_complete(system, 1, now);
         } else if (stage == SYSTEM_DNS_HOT_HELLO) {
-            if (asteriskd_supervisor_dns_waiting_for_rules(system)) return 0;
+            if (system_dns_waiting_for_rules(system)) return 0;
             if (!system_dns_consumers_current(system) || system_dns_begin_generation(system) != 0)
                 goto hot_failed;
             system->dns_hot_stage = SYSTEM_DNS_HOT_PREPARE;
@@ -479,7 +500,7 @@ int asteriskd_supervisor_dns_tick(
                 goto hot_failed;
             system->dns_hot_stage = SYSTEM_DNS_HOT_ACTIVATE;
         } else if (stage == SYSTEM_DNS_HOT_ACTIVATE) {
-            if (asteriskd_supervisor_dns_waiting_for_rules(system)) return 0;
+            if (system_dns_waiting_for_rules(system)) return 0;
             if (!system_dns_consumers_current(system)) goto hot_failed;
             if (system->dns.prepare_retry) {
                 system->dns_hot_stage = SYSTEM_DNS_HOT_WAIT_NETWORK;

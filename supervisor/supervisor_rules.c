@@ -270,7 +270,8 @@ static int system_run_matcher_loader(struct asteriskd_system_supervisor *system)
 
 static bool system_b2s_pins_ready(void *opaque) {
     struct asteriskd_system_supervisor *system = opaque;
-    if (system->helper_reaped) return true;
+    if (system->helper_reaped || asteriskd_runtime_lifecycle_stop_requested(system->runtime))
+        return true;
     if (asteriskd_b2s_verify(
             &system->loaded_config.config, &system->b2s_pin_plan,
             asteriskd_system_bpf_program_backend(), &system->b2s_verification,
@@ -290,6 +291,7 @@ static int system_start_and_verify_b2s(struct asteriskd_system_supervisor *syste
         .monotonic_milliseconds = now +
             (int64_t)system->loaded_config.config.readiness_timeout_milliseconds,
     };
+    system->b2s_verified = false;
     system->b2s_verify_error[0] = '\0';
     if (asteriskd_supervisor_pump_condition_periodic(system, &deadline,
             ASTERISKD_READINESS_POLL_INTERVAL_MILLIS, system_b2s_pins_ready) == 0 &&
