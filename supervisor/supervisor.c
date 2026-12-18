@@ -503,11 +503,8 @@ static int system_runtime_dispatch(void *opaque, const struct asteriskd_poll_sou
             asteriskd_supervisor_runtime_fatal(delta, ASTERISKD_COMPONENT_CONTROL, "control dispatch failed");
         }
     } else if (source->kind == ASTERISKD_POLL_NETWORK && system->network_opened) {
-        int64_t now = 0;
         char error[128U];
-        if (asteriskd_supervisor_runtime_clock(system, &now) != 0 ||
-            asteriskd_network_handle(
-                &system->network, (uint64_t)now, error, sizeof(error)) != 0) {
+        if (asteriskd_supervisor_drain_network(system, error, sizeof(error)) != 0) {
             asteriskd_supervisor_runtime_fatal(delta, ASTERISKD_COMPONENT_NETWORK, "network drain failed");
         } else if (asteriskd_network_has_immediate(&system->network)) {
             delta->flags |= ASTERISKD_DELTA_NETWORK_CHANGED;

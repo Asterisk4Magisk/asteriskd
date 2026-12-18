@@ -52,24 +52,6 @@ static struct asteriskd_traffic_hook_group *add_hook_group(
     return group;
 }
 
-static int add_jump(
-    struct asteriskd_traffic_hook_group *group,
-    enum asteriskd_builtin_chain builtin,
-    bool insert_at_head,
-    enum asteriskd_dns_transport dns_protocol,
-    const char *target) {
-    if (group == NULL || group->hook_count >= ASTERISKD_RULE_TRANSACTION_MAX_HOOKS) {
-        return ASTERISKD_CONFIG_INVALID;
-    }
-    struct asteriskd_traffic_hook *hook = &group->hooks[group->hook_count++];
-    memset(hook, 0, sizeof(*hook));
-    hook->builtin_chain = builtin;
-    hook->insert_at_head = insert_at_head;
-    hook->dns_destination_protocol = dns_protocol;
-    hook->verdict = ASTERISKD_HOOK_JUMP;
-    return asteriskd_copy_string(hook->jump_target, sizeof(hook->jump_target), target);
-}
-
 static struct asteriskd_route_effect *add_route(
     struct asteriskd_rule_transaction_plan *plan,
     enum asteriskd_route_effect_kind kind,
@@ -82,17 +64,10 @@ static struct asteriskd_route_effect *add_route(
     return effect;
 }
 
-static int add_normal_route(
-    struct asteriskd_rule_transaction_plan *plan,
+static int add_local_route(struct asteriskd_rule_transaction_plan *plan,
     enum asteriskd_ip_family family, bool dns_enhancement) {
-    struct asteriskd_route_effect *rule = add_route(plan, ASTERISKD_ROUTE_EFFECT_IP_RULE, family);
     struct asteriskd_route_effect *route = add_route(plan, ASTERISKD_ROUTE_EFFECT_ROUTE, family);
-    if (rule == NULL || route == NULL) return ASTERISKD_CONFIG_INVALID;
-    rule->table = ASTERISKD_TPROXY_TABLE;
-    rule->priority = ASTERISKD_ROUTE_RULE_PRIORITY;
-    rule->mark = ASTERISKD_PRIMARY_MARK;
-    rule->mark_mask = ASTERISKD_MARK_MASK;
-    rule->ip_rule_id = ASTERISKD_IP_RULE_TPROXY;
+    if (route == NULL) return ASTERISKD_CONFIG_INVALID;
     route->table = ASTERISKD_TPROXY_TABLE;
     route->local_route = true;
     route->loopback_source = dns_enhancement && family == ASTERISKD_IP_FAMILY_IPV4;
@@ -102,6 +77,31 @@ static int add_normal_route(
         return ASTERISKD_CONFIG_INVALID;
     }
     return 0;
+}
+
+static int add_normal_route(struct asteriskd_rule_transaction_plan *plan,
+    enum asteriskd_ip_family family, bool dns_enhancement) {
+    struct asteriskd_route_effect *rule = add_route(plan, ASTERISKD_ROUTE_EFFECT_IP_RULE, family);
+    if (rule == NULL) return ASTERISKD_CONFIG_INVALID;
+    rule->table = ASTERISKD_TPROXY_TABLE;
+    rule->priority = ASTERISKD_ROUTE_RULE_PRIORITY;
+    rule->mark = ASTERISKD_PRIMARY_MARK;
+    rule->mark_mask = ASTERISKD_MARK_MASK;
+    rule->ip_rule_id = ASTERISKD_IP_RULE_TPROXY;
+    return add_local_route(plan, family, dns_enhancement);
+}
+
+int asteriskd_rules_add_icmp6_route(struct asteriskd_rule_transaction_plan *plan, bool has_tproxy) {
+    // Keep local echo independent of the TUN2SOCKS routing mark.
+    struct asteriskd_route_effect *rule =
+        add_route(plan, ASTERISKD_ROUTE_EFFECT_IP_RULE, ASTERISKD_IP_FAMILY_IPV6);
+    if (rule == NULL) return ASTERISKD_CONFIG_INVALID;
+    rule->table = ASTERISKD_TPROXY_TABLE;
+    rule->priority = ASTERISKD_ICMP6_RULE_PRIORITY;
+    rule->mark = ASTERISKD_ICMP6_MARK;
+    rule->mark_mask = ASTERISKD_MARK_MASK;
+    rule->ip_rule_id = ASTERISKD_IP_RULE_ICMP6;
+    return has_tproxy ? 0 : add_local_route(plan, ASTERISKD_IP_FAMILY_IPV6, false);
 }
 
 int asteriskd_tproxy_rule_transaction_plan_build(
@@ -126,10 +126,11 @@ int asteriskd_tproxy_rule_transaction_plan_build(
     struct asteriskd_traffic_hook_group *hooks4 = add_hook_group(plan,
         ASTERISKD_IP_FAMILY_IPV4, ASTERISKD_IP_TABLE_MANGLE,
         ASTERISKD_CHAIN_TPROXY, ASTERISKD_RULE_TPROXY_ENTRY);
-    if (add_jump(hooks4, ASTERISKD_BUILTIN_PREROUTING, true, false,
+    if (asteriskd_rules_add_jump(hooks4, ASTERISKD_BUILTIN_PREROUTING, true, ASTERISKD_HOOK_ANY,
             "ASTERISK_TPROXY_PREROUTING") != 0 ||
-        add_jump(hooks4, ASTERISKD_BUILTIN_OUTPUT, false, false,
-            "ASTERISK_TPROXY_OUTPUT") != 0) return ASTERISKD_CONFIG_INVALID;
+        asteriskd_rules_add_jump(hooks4, ASTERISKD_BUILTIN_OUTPUT, false, ASTERISKD_HOOK_ANY,
+            "ASTERISK_TPROXY_OUTPUT") != 0)
+        return ASTERISKD_CONFIG_INVALID;
 
     bool dns_only = !config->enable_ipv6;
     if (dns_only && (!config->enable_local_dns || config->disable_system_ipv6)) return 0;
@@ -146,13 +147,17 @@ int asteriskd_tproxy_rule_transaction_plan_build(
     struct asteriskd_traffic_hook_group *hooks6 = add_hook_group(plan,
         ASTERISKD_IP_FAMILY_IPV6, ASTERISKD_IP_TABLE_MANGLE,
         ASTERISKD_CHAIN_TPROXY, ASTERISKD_RULE_TPROXY_ENTRY);
-    if (add_jump(hooks6, ASTERISKD_BUILTIN_PREROUTING, true, dns_only ? ASTERISKD_DNS_UDP : ASTERISKD_DNS_NONE,
+    enum asteriskd_hook_match match = dns_only ? ASTERISKD_HOOK_DNS_UDP : ASTERISKD_HOOK_ANY;
+    if (asteriskd_rules_add_jump(hooks6, ASTERISKD_BUILTIN_PREROUTING, true, match,
             "ASTERISK_TPROXY6_PREROUTING") != 0 ||
-        add_jump(hooks6, ASTERISKD_BUILTIN_OUTPUT, false, dns_only ? ASTERISKD_DNS_UDP : ASTERISKD_DNS_NONE,
-            "ASTERISK_TPROXY6_OUTPUT") != 0) return ASTERISKD_CONFIG_INVALID;
-    if (dns_only && (add_jump(hooks6, ASTERISKD_BUILTIN_PREROUTING, true, ASTERISKD_DNS_TCP,
-            "ASTERISK_TPROXY6_PREROUTING") != 0 ||
-        add_jump(hooks6, ASTERISKD_BUILTIN_OUTPUT, false, ASTERISKD_DNS_TCP,
-            "ASTERISK_TPROXY6_OUTPUT") != 0)) return ASTERISKD_CONFIG_INVALID;
+        asteriskd_rules_add_jump(
+            hooks6, ASTERISKD_BUILTIN_OUTPUT, false, match, "ASTERISK_TPROXY6_OUTPUT") != 0)
+        return ASTERISKD_CONFIG_INVALID;
+    if (dns_only &&
+        (asteriskd_rules_add_jump(hooks6, ASTERISKD_BUILTIN_PREROUTING, true,
+             ASTERISKD_HOOK_DNS_TCP, "ASTERISK_TPROXY6_PREROUTING") != 0 ||
+            asteriskd_rules_add_jump(hooks6, ASTERISKD_BUILTIN_OUTPUT, false,
+                ASTERISKD_HOOK_DNS_TCP, "ASTERISK_TPROXY6_OUTPUT") != 0))
+        return ASTERISKD_CONFIG_INVALID;
     return add_normal_route(plan, ASTERISKD_IP_FAMILY_IPV6, config->dns_enhancement);
 }

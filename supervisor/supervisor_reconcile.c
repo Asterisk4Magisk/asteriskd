@@ -47,25 +47,17 @@ void asteriskd_supervisor_reconcile_error(
 }
 
 static size_t system_owned_hook_arguments(
-    const struct asteriskd_owned_hook *hook,
-    const char **arguments,
-    size_t capacity) {
-    if (hook == NULL || arguments == NULL) return 0U;
-    if (hook->dns_destination_protocol != ASTERISKD_DNS_NONE) {
-        if (hook->dns_destination_protocol != ASTERISKD_DNS_TCP && hook->dns_destination_protocol != ASTERISKD_DNS_UDP) return 0U;
-        if (capacity < 6U) return 0U;
-        arguments[0] = "-p";
-        arguments[1] = hook->dns_destination_protocol == ASTERISKD_DNS_TCP ? "tcp" : "udp";
-        arguments[2] = "--dport";
-        arguments[3] = "53";
-        arguments[4] = "-j";
-        arguments[5] = hook->target;
-        return 6U;
+    const struct asteriskd_owned_hook *hook, bool listing, const char **arguments) {
+    size_t count = asteriskd_xtables_hook_match(hook->match, listing, arguments);
+    if (count == SIZE_MAX) return 0U;
+    arguments[count++] = "-j";
+    arguments[count++] = hook->target;
+    if (listing && strcmp(hook->target, "REJECT") == 0) {
+        arguments[count++] = "--reject-with";
+        arguments[count++] = hook->family == ASTERISKD_IP_FAMILY_IPV6 ? "icmp6-port-unreachable"
+                                                                      : "icmp-port-unreachable";
     }
-    if (capacity < 2U) return 0U;
-    arguments[0] = "-j";
-    arguments[1] = hook->target;
-    return 2U;
+    return count;
 }
 
 static const struct asteriskd_owned_chain *system_owned_hook_target_chain(
@@ -158,25 +150,10 @@ static bool system_listing_token_follows(const char *line, size_t length,
  */
 static int system_owned_hook_listing_counts(const struct system_rule_view *view,
     const struct asteriskd_owned_hook *hook, size_t *exact, size_t *loose) {
-    const char *arguments[10U];
-    size_t count = 0U;
-    const char *protocol = hook->dns_destination_protocol == ASTERISKD_DNS_TCP ? "tcp" : "udp";
-    bool dns = hook->dns_destination_protocol != ASTERISKD_DNS_NONE;
-    if (dns) {
-        arguments[count++] = "-p";
-        arguments[count++] = protocol;
-        arguments[count++] = "-m";
-        arguments[count++] = protocol;
-        arguments[count++] = "--dport";
-        arguments[count++] = "53";
-    }
-    arguments[count++] = "-j";
-    arguments[count++] = hook->target;
-    if (strcmp(hook->target, "REJECT") == 0) {
-        arguments[count++] = "--reject-with";
-        arguments[count++] = hook->family == ASTERISKD_IP_FAMILY_IPV6
-            ? "icmp6-port-unreachable" : "icmp-port-unreachable";
-    }
+    const char *arguments[ASTERISKD_XTABLES_MAX_HOOK_ARGUMENTS];
+    size_t count = system_owned_hook_arguments(hook, true, arguments);
+    if (!count) return -1;
+    bool dns = hook->match == ASTERISKD_HOOK_DNS_TCP || hook->match == ASTERISKD_HOOK_DNS_UDP;
     size_t position = 0U;
     if (view->length == 0U || asteriskd_xtables_rule_output_locate(view->bytes, view->length,
             hook->builtin_chain, arguments, count, exact, &position) != 0) return -1;
@@ -206,9 +183,8 @@ static int system_reconcile_hook(
     struct asteriskd_system_supervisor *system,
     const struct asteriskd_owned_hook *hook,
     bool remove) {
-    const char *arguments[6U];
-    size_t argument_count = system_owned_hook_arguments(
-        hook, arguments, sizeof(arguments) / sizeof(arguments[0]));
+    const char *arguments[ASTERISKD_XTABLES_MAX_HOOK_ARGUMENTS];
+    size_t argument_count = system_owned_hook_arguments(hook, false, arguments);
     size_t attempt;
 
     if (argument_count == 0U) return -1;

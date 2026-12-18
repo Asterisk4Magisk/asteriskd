@@ -25,7 +25,7 @@ with the source root on the include path (`-I<root>`).
 | `process/` | Core, helper and matcher process specs, child setup, readiness and stop coordination |
 | `resources/` | Owned-resource catalog, stateless reconciliation, the in-memory effect journal, BPF map/pin/matcher/bpf2socks verification |
 | `rules/` | Rule plans for TPROXY, TUN, local bypass and runtime slots, rule batches, TC install plans and netlink, TUN compatibility |
-| `network/` | Network reconciliation, hotspot offload policy, the AEN1 DNS companion client |
+| `network/` | Network reconciliation, hotspot interface selection, the AEN1 DNS companion client |
 | `service/` | Service control: Wi-Fi rules, schedules (cron) and the lock screen (keyguard) listener |
 | `supervisor/` | Linux supervisor: reactor backend, children, cleanup (`supervisor.c`); root actions and `iptables-restore --noflush` batches (`supervisor_action.c`); rtnetlink rules/routes and the tethering offload probe (`supervisor_rtnl.c`); UID-scoped IPv6 fallback (`supervisor_ipv6.c`); iptables rendering and snapshots (`supervisor_xtables.c`); TC (`supervisor_tc.c`); routes, BPF pins and sysctl (`supervisor_rules.c`); matcher/helper start, network open and hotspot offload (`supervisor_network.c`); owned-resource reconciliation (`supervisor_reconcile.c`); DNS enhancement transitions (`supervisor_dns.c`) |
 | `shared/` | Contracts kept byte-identical with bpf2socks |
@@ -202,6 +202,15 @@ state remains inactive. The daemon network contract accepts only IPv6 intent
 and shared-interface selectors used for Android tethering offload preparation.
 Matcher, local/fake DNS, ignored/virtual interfaces, private CIDRs and UID/direct
 policy must be empty. `tun2socks` retains the daemon-owned TUN rules.
+
+Only `tproxy`, `tun2socks` and `bpf2socks` support `network.enableFakeIcmp`.
+When enabled, asteriskd answers Echo Requests from all UIDs and selected
+hotspot interfaces locally. It drops IPv6 Echo Requests if `enableIpv6` is
+false. By default, only the IPv4 FakeIP redirect applies if configured.
+
+These modes and `tun` attempt to remove Android IPv6 tethering offload on
+selected hotspot interfaces regardless of this setting. Remaining offload
+may bypass both local replies and IPv6 drops.
 
 The matcher is an independent required overlay for `tproxy` or `tun2socks`. For both the matcher and bpf2socks, optional SELinux policy setup
 is best-effort and emits a warning when unavailable or unsuccessful. One-shot

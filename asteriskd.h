@@ -76,6 +76,7 @@ struct asteriskd_resource_operation;
     ASTERISKD_ANONYMOUS_SEAL_SEAL)
 /* Both normal and DNS proxy marks must precede Android's explicit network rule. */
 #define ASTERISKD_ROUTE_RULE_PRIORITY 12999U
+#define ASTERISKD_ICMP6_RULE_PRIORITY 8990U
 #define ASTERISKD_IPV6_FALLBACK_PRIORITY 31990U
 #define ASTERISKD_IPV6_FALLBACK_TABLE 28661U
 #define ASTERISKD_TPROXY_TABLE 160U
@@ -390,6 +391,7 @@ struct asteriskd_config {
     bool dns_enhancement;
     uint64_t core_dns_generation;
     bool enable_fake_dns;
+    bool enable_fake_icmp;
     bool has_fake_dns_ipv4_pool;
     char fake_dns_ipv4_pool[ASTERISKD_MAX_CIDR];
     char ignored_interfaces[ASTERISKD_MAX_INTERFACES][ASTERISKD_MAX_INTERFACE_NAME];
@@ -1022,6 +1024,7 @@ enum asteriskd_chain_id {
     ASTERISKD_CHAIN_ROUTING,
     ASTERISKD_CHAIN_DNS,
     ASTERISKD_CHAIN_FAKE_DNS,
+    ASTERISKD_CHAIN_FAKE_ICMP6,
     ASTERISKD_CHAIN_LOCAL_BYPASS,
     ASTERISKD_CHAIN_HOTSPOT,
     ASTERISKD_CHAIN_STATS_GUARD,
@@ -1033,6 +1036,7 @@ enum asteriskd_rule_id {
     ASTERISKD_RULE_ROUTING_ENTRY,
     ASTERISKD_RULE_DNS_ENTRY,
     ASTERISKD_RULE_FAKE_DNS_ENTRY,
+    ASTERISKD_RULE_FAKE_ICMP6_ENTRY,
     ASTERISKD_RULE_LOCAL_BYPASS_ENTRY,
     ASTERISKD_RULE_HOTSPOT_ENTRY,
     ASTERISKD_RULE_STATS_GUARD_ENTRY,
@@ -1043,6 +1047,7 @@ enum asteriskd_ip_rule_id {
     ASTERISKD_IP_RULE_TPROXY,
     ASTERISKD_IP_RULE_TUNNEL,
     ASTERISKD_IP_RULE_TOKEN,
+    ASTERISKD_IP_RULE_ICMP6,
     ASTERISKD_IP_RULE_COUNT,
 };
 
@@ -1072,17 +1077,18 @@ struct asteriskd_owned_chain {
     const char *name;
 };
 
-enum asteriskd_dns_transport {
-    ASTERISKD_DNS_NONE = 0,
-    ASTERISKD_DNS_TCP = 6,
-    ASTERISKD_DNS_UDP = 17,
+enum asteriskd_hook_match {
+    ASTERISKD_HOOK_ANY = 0,
+    ASTERISKD_HOOK_DNS_TCP = 6,
+    ASTERISKD_HOOK_DNS_UDP = 17,
+    ASTERISKD_HOOK_ICMP6 = 58,
 };
 
 struct asteriskd_owned_hook {
     enum asteriskd_ip_family family;
     enum asteriskd_ip_table table;
     const char *builtin_chain;
-    enum asteriskd_dns_transport dns_destination_protocol;
+    enum asteriskd_hook_match match;
     const char *target;
 };
 
@@ -1107,6 +1113,8 @@ struct asteriskd_owned_resource_catalog {
     const char *b2s_root;
     const char *fake_dns_output_chain;
     const char *fake_dns_prerouting_chain;
+    const char *fake_icmp6_output_chain;
+    const char *fake_icmp6_prerouting_chain;
     const struct asteriskd_owned_chain *chains;
     size_t chain_count;
     const struct asteriskd_owned_hook *hooks;
@@ -1357,7 +1365,7 @@ struct asteriskd_private_chain_group {
 struct asteriskd_traffic_hook {
     enum asteriskd_builtin_chain builtin_chain;
     bool insert_at_head;
-    enum asteriskd_dns_transport dns_destination_protocol;
+    enum asteriskd_hook_match match;
     enum asteriskd_hook_verdict verdict;
     char jump_target[ASTERISKD_MAX_CHAIN_NAME];
 };
@@ -1406,6 +1414,9 @@ struct asteriskd_rule_transaction_plan {
 
 int asteriskd_rule_transaction_plan_build(
     const struct asteriskd_config *, struct asteriskd_rule_transaction_plan *);
+int asteriskd_rules_add_jump(struct asteriskd_traffic_hook_group *, enum asteriskd_builtin_chain,
+    bool insert_at_head, enum asteriskd_hook_match, const char *);
+int asteriskd_rules_add_icmp6_route(struct asteriskd_rule_transaction_plan *, bool has_tproxy);
 int asteriskd_tproxy_rule_transaction_plan_build(
     const struct asteriskd_config *, struct asteriskd_rule_transaction_plan *);
 int asteriskd_tun_rule_transaction_plan_build(
@@ -1468,7 +1479,10 @@ int asteriskd_xtables_cursor_next(struct asteriskd_xtables_cursor *, const char 
 bool asteriskd_xtables_cursor_expect(struct asteriskd_xtables_cursor *,
     const char *const *, size_t);
 bool asteriskd_xtables_cursor_complete(struct asteriskd_xtables_cursor *);
-size_t asteriskd_xtables_fake_dns_arguments(const char *, const char **);
+#define ASTERISKD_XTABLES_MAX_ECHO_ARGUMENTS 12U
+size_t asteriskd_xtables_echo_arguments(
+    const struct asteriskd_config *, enum asteriskd_ip_family, const char *, const char **);
+size_t asteriskd_xtables_hook_match(enum asteriskd_hook_match, bool explicit_module, const char **);
 int asteriskd_xtables_private_chain_counts(
     const char *, size_t, const char *, size_t *, size_t *);
 int asteriskd_xtables_save_table_listing(
@@ -2033,7 +2047,12 @@ void asteriskd_control_server_destroy(
     struct asteriskd_control_server *);
 
 struct asteriskd_network_effect_request {
-    struct asteriskd_effect effect;
+    /* A best-effort tether check is independent of the IPv6 sysctl journal. */
+    bool clear_tether;
+    union {
+        char tether_interface[ASTERISKD_MAX_INTERFACE_NAME];
+        struct asteriskd_effect effect;
+    };
     /* Restore the journaled original value instead of applying the effect. */
     bool restore;
 };
@@ -2344,6 +2363,7 @@ int asteriskd_b2s_verify(
 const struct asteriskd_bpf_program_backend *asteriskd_system_bpf_program_backend(void);
 
 #define ASTERISKD_NETWORK_GROUP_LINK UINT32_C(0x00000001)
+#define ASTERISKD_NETWORK_GROUP_TC UINT32_C(0x00000008)
 #define ASTERISKD_NETWORK_GROUP_IPV4_ADDRESS UINT32_C(0x00000010)
 #define ASTERISKD_NETWORK_GROUP_IPV6_ADDRESS UINT32_C(0x00000100)
 #define ASTERISKD_NETWORK_GROUP_IPV6_ROUTE UINT32_C(0x00000400)
@@ -2407,7 +2427,7 @@ struct asteriskd_network_runtime {
     uint64_t deadline_milliseconds;
     bool integrity_loss;
     const struct asteriskd_network_effect_sink *effect_sink;
-    /* Grows with the netd networks; one request per guarded interface at most. */
+    /* Coalesce pending sysctls and tether checks separately per interface. */
     struct asteriskd_network_effect_request *immediate_requests;
     size_t immediate_request_count;
     size_t immediate_request_capacity;
@@ -2453,15 +2473,16 @@ const struct asteriskd_network_backend *asteriskd_system_network_backend(void);
 #define ASTERISKD_HOTSPOT_TC_HANDLE 1U
 #define ASTERISKD_ETH_PROTOCOL_ALL UINT32_C(0x0003)
 
-enum asteriskd_hotspot_ipv6_offload_policy {
-    ASTERISKD_HOTSPOT_IPV6_OFFLOAD_KEEP,
-    ASTERISKD_HOTSPOT_IPV6_OFFLOAD_REMOVE_PREF1_REQUIRED,
-    ASTERISKD_HOTSPOT_IPV6_OFFLOAD_REMOVE_PREF1_PREF2_BEST_EFFORT,
+struct asteriskd_tc_tether_filter {
+    uint32_t interface_index;
+    uint32_t priority;
+    uint32_t handle;
 };
 
-bool asteriskd_hotspot_tc_output_has_android_offload(const void *, size_t);
-enum asteriskd_hotspot_ipv6_offload_policy asteriskd_hotspot_ipv6_offload_policy_for(
-    const struct asteriskd_config *);
+/* Returns 1 for an Android IPv6 tether filter, 0 for unrelated traffic, -1 on bad input. */
+int asteriskd_tc_decode_tether_filter(const void *, size_t, struct asteriskd_tc_tether_filter *);
+bool asteriskd_hotspot_tc_enabled(const struct asteriskd_config *);
+bool asteriskd_hotspot_interface_selected(const struct asteriskd_config *, const char *);
 
 enum asteriskd_tc_slot_state {
     ASTERISKD_TC_SLOT_ABSENT,

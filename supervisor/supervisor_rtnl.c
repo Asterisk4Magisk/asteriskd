@@ -21,6 +21,8 @@
 
 #define RTNL_RECEIVE_BUFFER 65536U
 #define RTNL_DUMP_ATTEMPTS 3
+#define RTNL_TETHER_CHECK_LIMIT 16U
+#define RTNL_TETHER_BUDGET_MS 100
 
 /* Renders into the supervisor's captured stdout, growing it on demand. */
 struct rtnl_output {
@@ -776,87 +778,64 @@ int asteriskd_supervisor_rtnl_route_render(struct asteriskd_system_supervisor *s
     return result == 0 && !output.overflow ? 0 : -1;
 }
 
-struct rtnl_offload_filter {
-    uint32_t interface_index;
-    uint32_t info;
-    bool present;
-};
-
-/* Flags an ingress IPv6 filter at the queried priority whose bpf program is a tether offload. */
 static int rtnl_match_offload_filter(const struct nlmsghdr *message, void *opaque) {
-    struct rtnl_offload_filter *filter = opaque;
     if (message->nlmsg_type != RTM_NEWTFILTER) return 0;
-    if (message->nlmsg_len < NLMSG_LENGTH(sizeof(struct tcmsg))) return -1;
-    const struct tcmsg *header = NLMSG_DATA(message);
-    if (header->tcm_ifindex != (int)filter->interface_index ||
-        header->tcm_parent != ASTERISKD_TC_PARENT_CLSACT_INGRESS ||
-        header->tcm_info != filter->info) return 0;
-    int length = (int)message->nlmsg_len - (int)NLMSG_LENGTH(sizeof(*header));
-    for (const struct rtattr *attribute = (const struct rtattr *)((const unsigned char *)header +
-                NLMSG_ALIGN(sizeof(*header)));
-            RTA_OK(attribute, length); attribute = RTA_NEXT(attribute, length)) {
-        if (attribute->rta_type != TCA_OPTIONS) continue;
-        int nested_length = (int)RTA_PAYLOAD(attribute);
-        for (const struct rtattr *option = RTA_DATA(attribute); RTA_OK(option, nested_length);
-                option = RTA_NEXT(option, nested_length)) {
-            if (option->rta_type == TCA_BPF_NAME &&
-                asteriskd_hotspot_tc_output_has_android_offload(
-                    RTA_DATA(option), RTA_PAYLOAD(option))) filter->present = true;
-        }
-    }
+    struct asteriskd_tc_tether_filter *target = opaque;
+    struct asteriskd_tc_tether_filter filter;
+    int match =
+        asteriskd_tc_decode_tether_filter(NLMSG_DATA(message), NLMSG_PAYLOAD(message, 0), &filter);
+    if (match <= 0) return match;
+    if (filter.interface_index == target->interface_index && filter.priority == target->priority)
+        target->handle = filter.handle;
     return 0;
 }
 
-static void rtnl_offload_reset(void *opaque) {
-    ((struct rtnl_offload_filter *)opaque)->present = false;
-}
-
-/*
- * In-process replacement for the hotspot offload "tc filter show/del dev <if>
- * ingress protocol ipv6 pref <n>" pair: reports whether that ingress filter
- * runs an Android tether offload program and, when asked, deletes the whole
- * priority as tc would.
- */
-int asteriskd_supervisor_rtnl_tether_offload(struct asteriskd_system_supervisor *system,
-    uint32_t interface_index, uint32_t priority, bool remove, bool *present) {
-    if (system == NULL || interface_index == 0U || priority == 0U ||
-        priority > UINT16_MAX || present == NULL) return -1;
-    struct rtnl_offload_filter filter = {
-        .interface_index = interface_index,
-        .info = TC_H_MAKE(priority << 16U, htons(ETH_P_IPV6)),
-    };
-    struct rtnl_socket sock = rtnl_open(0);
+/* Delete only a verified BPF handle. A concurrent detach or another tether program
+ * at the same priority requires a fresh dump, never a wildcard deletion. */
+int asteriskd_supervisor_rtnl_clear_tether(uint32_t interface_index, uint32_t priority) {
+    if (!interface_index || (priority != 1U && priority != 2U)) return -1;
+    // Share one short deadline across all dumps and deletes for this optional check.
+    struct rtnl_socket sock = rtnl_open(RTNL_TETHER_BUDGET_MS);
     if (sock.fd < 0) return -1;
+    struct asteriskd_tc_tether_filter filter = {
+        .interface_index = interface_index,
+        .priority = priority,
+    };
+    struct tcmsg selector = {
+        .tcm_family = AF_UNSPEC,
+        .tcm_ifindex = (int)interface_index,
+        .tcm_parent = ASTERISKD_TC_PARENT_CLSACT_INGRESS,
+        .tcm_info = TC_H_MAKE(priority << 16U, htons(ETH_P_IPV6)),
+    };
     int result = -1;
-    for (int attempt = 0; attempt < RTNL_DUMP_ATTEMPTS && result < 0; ++attempt) {
-        rtnl_offload_reset(&filter);
-        struct rtnl_request request;
-        memset(&request, 0, sizeof(request));
-        request.header.nlmsg_len = NLMSG_LENGTH(sizeof(struct tcmsg));
+    for (unsigned pass = 0U; pass <= RTNL_TETHER_CHECK_LIMIT; ++pass) {
+        struct rtnl_request request = {0};
+        request.header.nlmsg_len = NLMSG_LENGTH(sizeof(selector));
         request.header.nlmsg_type = RTM_GETTFILTER;
         request.header.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
-        request.body.filter.tcm_family = AF_UNSPEC;
-        request.body.filter.tcm_ifindex = (int)interface_index;
-        request.body.filter.tcm_parent = ASTERISKD_TC_PARENT_CLSACT_INGRESS;
-        request.body.filter.tcm_info = filter.info;
-        result = rtnl_transact(sock, &request.header, rtnl_match_offload_filter, &filter);
-    }
-    if (result == 0 && filter.present && remove) {
-        struct rtnl_request request;
-        memset(&request, 0, sizeof(request));
-        request.header.nlmsg_len = NLMSG_LENGTH(sizeof(struct tcmsg));
+        request.body.filter = selector;
+        for (int attempt = 0; attempt < RTNL_DUMP_ATTEMPTS; ++attempt) {
+            filter.handle = 0U;
+            result = rtnl_transact(sock, &request.header, rtnl_match_offload_filter, &filter);
+            if (result >= 0) break;
+        }
+        if (result != 0) {
+            result = -1;
+            break;
+        }
+        if (!filter.handle) break;
+        // The final dump distinguishes a remaining filter from a successful last delete.
+        result = 1;
+        if (pass == RTNL_TETHER_CHECK_LIMIT) break;
         request.header.nlmsg_type = RTM_DELTFILTER;
         request.header.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
-        request.body.filter.tcm_family = AF_UNSPEC;
-        request.body.filter.tcm_ifindex = (int)interface_index;
-        request.body.filter.tcm_parent = ASTERISKD_TC_PARENT_CLSACT_INGRESS;
-        request.body.filter.tcm_info = filter.info;
-        result = rtnl_transact(sock, &request.header, NULL, NULL);
+        request.body.filter.tcm_handle = filter.handle;
+        if (rtnl_attribute_add(&request, TCA_KIND, "bpf", sizeof("bpf")) != 0) break;
+        int removed = rtnl_transact(sock, &request.header, NULL, NULL);
+        if (removed != 0 && removed != ENOENT) break;
     }
     (void)close(sock.fd);
-    if (result > 0) rtnl_record_error(system, result);
-    *present = filter.present;
-    return result == 0 ? 0 : -1;
+    return result;
 }
 
 #endif

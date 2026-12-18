@@ -230,22 +230,38 @@ int asteriskd_ip_route_output_classify(
     return 0;
 }
 
-size_t asteriskd_xtables_fake_dns_arguments(
-    const char *pool, const char **arguments) {
-    size_t pool_length = pool == NULL ? 0U : strnlen(pool, ASTERISKD_MAX_CIDR);
-    if (arguments == NULL || pool_length == 0U || pool_length >= ASTERISKD_MAX_CIDR ||
-        strpbrk(pool, " \t\r\n") != NULL) return 0U;
-    arguments[0] = "-d";
-    arguments[1] = pool;
-    arguments[2] = "-p";
-    arguments[3] = "icmp";
-    arguments[4] = "-m";
-    arguments[5] = "icmp";
-    arguments[6] = "--icmp-type";
-    arguments[7] = "8";
-    arguments[8] = "-j";
-    arguments[9] = "REDIRECT";
-    return 10U;
+size_t asteriskd_xtables_echo_arguments(const struct asteriskd_config *config,
+    enum asteriskd_ip_family family, const char *input, const char **arguments) {
+    if (!config || !arguments) return 0U;
+    bool ipv6 = family == ASTERISKD_IP_FAMILY_IPV6;
+    size_t count = 0U;
+    if (!config->enable_fake_icmp) {
+        const char *pool = config->fake_dns_ipv4_pool;
+        size_t length = strnlen(pool, ASTERISKD_MAX_CIDR);
+        if (ipv6 || !config->enable_fake_dns || !length || length >= ASTERISKD_MAX_CIDR ||
+            strpbrk(pool, " \t\r\n"))
+            return 0U;
+        arguments[count++] = "-d";
+        arguments[count++] = pool;
+    } else if (input) {
+        arguments[count++] = "-i";
+        arguments[count++] = input;
+    }
+    arguments[count++] = "-p";
+    arguments[count++] = ipv6 ? "ipv6-icmp" : "icmp";
+    arguments[count++] = "-m";
+    arguments[count++] = ipv6 ? "icmp6" : "icmp";
+    arguments[count++] = ipv6 ? "--icmpv6-type" : "--icmp-type";
+    arguments[count++] = ipv6 ? "128" : "8";
+    arguments[count++] = "-j";
+    if (ipv6 && config->enable_ipv6) {
+        arguments[count++] = "MARK";
+        arguments[count++] = "--set-xmark";
+        arguments[count++] = ASTERISKD_ICMP6_MATCH;
+    } else {
+        arguments[count++] = ipv6 ? "DROP" : "REDIRECT";
+    }
+    return count;
 }
 
 int asteriskd_xtables_cursor_init(struct asteriskd_xtables_cursor *cursor,
@@ -372,20 +388,33 @@ malformed:
     return -1;
 }
 
+size_t asteriskd_xtables_hook_match(
+    enum asteriskd_hook_match match, bool explicit_module, const char **arguments) {
+    if (match == ASTERISKD_HOOK_ANY) return 0U;
+    if (match == ASTERISKD_HOOK_ICMP6) {
+        arguments[0] = "-p";
+        arguments[1] = "ipv6-icmp";
+        return 2U;
+    }
+    if (match != ASTERISKD_HOOK_DNS_TCP && match != ASTERISKD_HOOK_DNS_UDP) return SIZE_MAX;
+    const char *protocol = match == ASTERISKD_HOOK_DNS_TCP ? "tcp" : "udp";
+    size_t count = 0U;
+    arguments[count++] = "-p";
+    arguments[count++] = protocol;
+    if (explicit_module) {
+        arguments[count++] = "-m";
+        arguments[count++] = protocol;
+    }
+    arguments[count++] = "--dport";
+    arguments[count++] = "53";
+    return count;
+}
+
 size_t asteriskd_xtables_hook_arguments(
     const struct asteriskd_traffic_hook *hook, const char **arguments) {
     if (hook == NULL || arguments == NULL) return 0U;
-    size_t count = 0U;
-    if (hook->dns_destination_protocol != ASTERISKD_DNS_NONE) {
-        if (hook->dns_destination_protocol != ASTERISKD_DNS_TCP && hook->dns_destination_protocol != ASTERISKD_DNS_UDP) return 0U;
-        const char *protocol = hook->dns_destination_protocol == ASTERISKD_DNS_TCP ? "tcp" : "udp";
-        arguments[count++] = "-p";
-        arguments[count++] = protocol;
-        arguments[count++] = "-m";
-        arguments[count++] = protocol;
-        arguments[count++] = "--dport";
-        arguments[count++] = "53";
-    }
+    size_t count = asteriskd_xtables_hook_match(hook->match, true, arguments);
+    if (count == SIZE_MAX) return 0U;
     arguments[count++] = "-j";
     if (hook->verdict == ASTERISKD_HOOK_JUMP) {
         arguments[count++] = hook->jump_target;
@@ -394,11 +423,27 @@ size_t asteriskd_xtables_hook_arguments(
     } else if (hook->verdict == ASTERISKD_HOOK_REJECT) {
         arguments[count++] = "REJECT";
         arguments[count++] = "--reject-with";
-        arguments[count++] = hook->dns_destination_protocol == ASTERISKD_DNS_TCP ? "tcp-reset" : "icmp6-port-unreachable";
+        arguments[count++] =
+            hook->match == ASTERISKD_HOOK_DNS_TCP ? "tcp-reset" : "icmp6-port-unreachable";
     } else {
         return 0U;
     }
     return count;
+}
+
+/*
+ * iptables releases print the ICMPv6 protocol and match under different
+ * names ("icmpv6", "ipv6-icmp", "icmp6"); accept any spelling for either.
+ */
+static size_t icmpv6_alias_length(const char *text, size_t length) {
+    static const char *const aliases[] = {"ipv6-icmp", "icmpv6", "icmp6"};
+    for (size_t index = 0U; index < sizeof(aliases) / sizeof(aliases[0]); ++index) {
+        size_t size = strlen(aliases[index]);
+        if (size <= length && memcmp(text, aliases[index], size) == 0 &&
+            (size == length || text[size] == ' '))
+            return size;
+    }
+    return 0U;
 }
 
 static bool xtables_rule_matches(const char *rule, size_t length,
@@ -410,6 +455,15 @@ static bool xtables_rule_matches(const char *rule, size_t length,
         }
         const char *token = arguments[i];
         size_t size = token ? strnlen(token, ASTERISKD_MAX_CHILD_ARG) : 0U;
+        if (i && size && token[0] == 'i' &&
+            (!strcmp(arguments[i - 1U], "-p") || !strcmp(arguments[i - 1U], "-m")) &&
+            icmpv6_alias_length(token, size) == size) {
+            size_t observed = icmpv6_alias_length(rule, length);
+            if (observed == 0U) return false;
+            rule += observed;
+            length -= observed;
+            continue;
+        }
         if (!size || size >= ASTERISKD_MAX_CHILD_ARG || size > length ||
             memcmp(rule, token, size) || strpbrk(token, " \t\r\n")) return false;
         rule += size;

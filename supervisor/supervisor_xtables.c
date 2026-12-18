@@ -714,6 +714,24 @@ static int system_populate_proxy_output(struct asteriskd_system_supervisor *syst
     return system_append_policy_output(system, family, chain);
 }
 
+// Local echo ignores UID policy. Only selected tether interfaces enter on ingress.
+static int system_populate_echo(struct asteriskd_system_supervisor *system,
+    const struct asteriskd_private_chain_group *group, const char *chain) {
+    const struct asteriskd_config *config = &system->loaded_config.config;
+    bool per_interface = config->enable_fake_icmp && strcmp(chain, group->names[0]) != 0;
+    size_t rules = per_interface ? config->hotspot_interface_count : 1U;
+    for (size_t i = 0U; i < rules; ++i) {
+        const char *input = per_interface ? config->hotspot_interfaces[i] : NULL;
+        const char *args[ASTERISKD_XTABLES_MAX_ECHO_ARGUMENTS];
+        size_t count = asteriskd_xtables_echo_arguments(config, group->family, input, args);
+        if (!count ||
+            asteriskd_supervisor_xtables_zero(
+                system, group->family, group->table, "-A", chain, args, count) != 0)
+            return -1;
+    }
+    return 0;
+}
+
 static int system_populate_private_chain(
     struct asteriskd_system_supervisor *system,
     const struct asteriskd_private_chain_group *group, const char *chain) {
@@ -795,14 +813,9 @@ static int system_populate_private_chain(
             ASTERISKD_IP_TABLE_FILTER, "-A", chain, reject,
             sizeof(reject) / sizeof(reject[0]));
     }
-    if (group->chain_id == ASTERISKD_CHAIN_FAKE_DNS) {
-        const char *pool = system->loaded_config.config.fake_dns_ipv4_pool;
-        const char *arguments[10U];
-        size_t argument_count = asteriskd_xtables_fake_dns_arguments(pool, arguments);
-        if (argument_count == 0U) return -1;
-        return asteriskd_supervisor_xtables_zero(system, ASTERISKD_IP_FAMILY_IPV4,
-            ASTERISKD_IP_TABLE_NAT, "-A", chain, arguments,
-            argument_count);
+    if (group->chain_id == ASTERISKD_CHAIN_FAKE_ICMP6 ||
+        group->chain_id == ASTERISKD_CHAIN_FAKE_DNS) {
+        return system_populate_echo(system, group, chain);
     }
     return -1;
 }

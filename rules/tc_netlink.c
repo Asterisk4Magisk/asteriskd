@@ -38,9 +38,8 @@ static size_t align4(size_t value) {
     return (value + 3U) & ~((size_t)3U);
 }
 
-static int route_attributes(
-    const unsigned char *bytes, size_t length,
-    struct route_attribute_view *views, size_t view_count) {
+static int route_attributes(const unsigned char *bytes, size_t length,
+    struct route_attribute_view *views, size_t view_count, bool strict) {
     memset(views, 0, view_count * sizeof(*views));
     size_t offset = 0U;
     while (offset < length) {
@@ -50,10 +49,14 @@ static int route_attributes(
         size_t raw_length = attribute.length;
         size_t aligned_length = align4(raw_length);
         uint16_t type = (uint16_t)(attribute.type & UINT16_C(0x3fff));
-        if (raw_length < sizeof(attribute) || aligned_length > length - offset ||
-            type == 0U || type >= view_count || views[type].data != NULL) return -1;
-        views[type].data = bytes + offset + sizeof(attribute);
-        views[type].length = raw_length - sizeof(attribute);
+        if (raw_length < sizeof(attribute) || aligned_length > length - offset) return -1;
+        if (type == 0U || type >= view_count) {
+            if (strict) return -1;
+        } else {
+            if (views[type].data != NULL) return -1;
+            views[type].data = bytes + offset + sizeof(attribute);
+            views[type].length = raw_length - sizeof(attribute);
+        }
         offset += aligned_length;
     }
     return offset == length ? 0 : -1;
@@ -80,6 +83,47 @@ static bool attribute_string(
 
 static uint16_t network_to_host_u16(uint16_t value) {
     return (uint16_t)((value << 8U) | (value >> 8U));
+}
+
+/* Use the same wire decoder for multicast notifications and targeted RTM_GETTFILTER dumps.
+ * Android may supply additional attributes beyond the ones needed to identify its program. */
+int asteriskd_tc_decode_tether_filter(
+    const void *payload, size_t length, struct asteriskd_tc_tether_filter *filter) {
+    enum { tc_kind = 1, tc_options = 2, tc_chain = 11, tc_bpf_name = 7 };
+    struct tc_message_wire message;
+    if (!payload || !filter || length < sizeof(message)) return -1;
+    memcpy(&message, payload, sizeof(message));
+    uint32_t priority = message.info >> 16U;
+    if (message.parent != ASTERISKD_TC_PARENT_CLSACT_INGRESS ||
+        network_to_host_u16((uint16_t)message.info) != UINT16_C(0x86dd) ||
+        (priority != 1U && priority != 2U))
+        return 0;
+    if (message.interface_index <= 0) return -1;
+
+    struct route_attribute_view attributes[tc_chain + 1U];
+    const unsigned char *bytes = payload;
+    if (route_attributes(bytes + sizeof(message), length - sizeof(message), attributes,
+            tc_chain + 1U, false) != 0)
+        return -1;
+    uint32_t chain = 0U;
+    if (attributes[tc_chain].data && !attribute_u32(&attributes[tc_chain], &chain)) return -1;
+    if (chain || !attributes[tc_kind].data || attributes[tc_kind].length != sizeof("bpf") ||
+        memcmp(attributes[tc_kind].data, "bpf", sizeof("bpf")) != 0)
+        return 0;
+
+    struct route_attribute_view options[tc_bpf_name + 1U];
+    if (route_attributes(attributes[tc_options].data, attributes[tc_options].length, options,
+            tc_bpf_name + 1U, false) != 0)
+        return -1;
+    if (!options[tc_bpf_name].data) return 0;
+    char name[256U];
+    if (!attribute_string(&options[tc_bpf_name], name, sizeof(name))) return -1;
+    if (!strstr(name, "prog_offload_schedcls_tether_")) return 0;
+    if (!message.handle) return -1;
+    filter->interface_index = (uint32_t)message.interface_index;
+    filter->priority = priority;
+    filter->handle = message.handle;
+    return 1;
 }
 
 static bool netlink_done_success(const unsigned char *payload, size_t length) {
@@ -131,8 +175,9 @@ static int decode_expected_tc_filter_message(
         return 0;
     }
     struct route_attribute_view attributes[17U];
-    if (route_attributes(bytes + sizeof(message), length - sizeof(message),
-            attributes, sizeof(attributes) / sizeof(attributes[0])) != 0) return -1;
+    if (route_attributes(bytes + sizeof(message), length - sizeof(message), attributes,
+            sizeof(attributes) / sizeof(attributes[0]), true) != 0)
+        return -1;
     char kind[16U];
     uint32_t chain = 0U;
     if (!attribute_string(&attributes[1U], kind, sizeof(kind)) ||
@@ -150,8 +195,9 @@ static int decode_expected_tc_filter_message(
     }
 
     struct route_attribute_view options[12U];
-    if (route_attributes(attributes[2U].data, attributes[2U].length,
-            options, sizeof(options) / sizeof(options[0])) != 0) return -1;
+    if (route_attributes(attributes[2U].data, attributes[2U].length, options,
+            sizeof(options) / sizeof(options[0]), true) != 0)
+        return -1;
     for (size_t type = 1U; type < sizeof(options) / sizeof(options[0]); ++type) {
         if (options[type].data != NULL && type != 7U && type != 8U &&
             type != 9U && type != 10U && type != 11U) return -1;
@@ -317,9 +363,10 @@ static int decode_tc_qdisc_message(
     memcpy(&message, bytes, sizeof(message));
     if (message.interface_index != (int32_t)interface_index) return 0;
     struct route_attribute_view attributes[15U];
-    if (route_attributes(bytes + sizeof(message), length - sizeof(message),
-            attributes, sizeof(attributes) / sizeof(attributes[0])) != 0 ||
-        attributes[1U].data == NULL) return -1;
+    if (route_attributes(bytes + sizeof(message), length - sizeof(message), attributes,
+            sizeof(attributes) / sizeof(attributes[0]), true) != 0 ||
+        attributes[1U].data == NULL)
+        return -1;
     for (size_t type = 1U; type < sizeof(attributes) / sizeof(attributes[0]); ++type) {
         if (attributes[type].data == NULL) continue;
         if (type != 1U && type != 2U && type != 3U && type != 4U &&

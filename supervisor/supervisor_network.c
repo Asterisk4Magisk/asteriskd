@@ -76,6 +76,13 @@ int asteriskd_supervisor_effect_start_helper(
     return 0;
 }
 
+static void system_check_tc_subscription(struct asteriskd_system_supervisor *system) {
+    if (system->network.groups & ASTERISKD_NETWORK_GROUP_TC) return;
+    (void)asteriskd_log_line(&system->logger, ASTERISKD_LOG_LEVEL_WARNING,
+        ASTERISKD_COMPONENT_NETWORK, ASTERISKD_LOG_EVENT_CAPABILITY_ADJUSTED,
+        "TC notifications unavailable, continuing without immediate tether checks");
+}
+
 int asteriskd_supervisor_effect_open_network(void *opaque) {
     struct asteriskd_system_supervisor *system = opaque;
     system->cleanup_in_progress = false;
@@ -92,11 +99,25 @@ int asteriskd_supervisor_effect_open_network(void *opaque) {
         return -1;
     }
     system->network_opened = true;
+    if (asteriskd_hotspot_tc_enabled(&system->loaded_config.config))
+        system_check_tc_subscription(system);
     system->network_effect_sink.dispatch = asteriskd_supervisor_network_effect_dispatch;
     system->network_effect_sink.context = system;
     if (asteriskd_network_set_effect_sink(
             &system->network, &system->network_effect_sink) != 0) return -1;
     return asteriskd_supervisor_sync_ipv6_guard(system);
+}
+
+int asteriskd_supervisor_drain_network(
+    struct asteriskd_system_supervisor *system, char *error, size_t error_size) {
+    int64_t now = 0;
+    // A socket reopen can lose TC notifications. Warn once per transition.
+    bool had_tc = (system->network.groups & ASTERISKD_NETWORK_GROUP_TC) != 0U;
+    if (asteriskd_supervisor_runtime_clock(system, &now) != 0 ||
+        asteriskd_network_handle(&system->network, (uint64_t)now, error, error_size) != 0)
+        return -1;
+    if (had_tc) system_check_tc_subscription(system);
+    return 0;
 }
 
 static int system_getifaddrs(struct ifaddrs **addresses, char *error, size_t error_size) {
@@ -413,17 +434,7 @@ int asteriskd_supervisor_refresh_local_ipv6(struct asteriskd_system_supervisor *
     return 0;
 }
 
-static bool system_hotspot_interface_selected(
-    const struct asteriskd_config *config, const char *name) {
-    for (size_t index = 0U; index < config->hotspot_interface_count; ++index) {
-        if (asteriskd_interface_matches_selector(
-                name, config->hotspot_interfaces[index])) return true;
-    }
-    return false;
-}
-
-/* Links disappear normally, for example while tethering is stopped or recreated.
- * Keep lookup failures distinct so a live link's failures remain fatal. */
+/* A link can disappear normally while tethering is stopped or recreated. */
 static int system_interface_index(const char *name, uint32_t *index) {
     *index = if_nametoindex(name);
     if (*index != 0U) return 0;
@@ -437,64 +448,41 @@ int asteriskd_supervisor_interface_state(const char *name, uint32_t index) {
     return current == index ? 0 : 1;
 }
 
-static int system_clear_android_hotspot_offload_interface(
-    struct asteriskd_system_supervisor *system, const char *name, uint32_t priority) {
-    // Probed and removed over rtnetlink; no tc process per interface and priority.
-    uint32_t interface_index = 0U;
-    int found = system_interface_index(name, &interface_index);
-    if (found != 0) return found == 1 ? 0 : -1;
-    bool present = false;
-    int result = asteriskd_supervisor_rtnl_tether_offload(
-        system, interface_index, priority, true, &present);
-    if (result != 0 && asteriskd_supervisor_interface_state(name, interface_index) == 1) return 0;
-    return result;
-}
-
-static void system_log_optional_hotspot_offload_cleanup_failure(
-    struct asteriskd_system_supervisor *system, const char *name, const char *priority) {
-    char message[192U];
-    int written = snprintf(message, sizeof(message),
-        "optional Android IPv6 tethering offload cleanup failed%s%s%s%s; continuing",
-        name != NULL ? " for " : "", name != NULL ? name : "",
-        priority != NULL ? " pref " : "", priority != NULL ? priority : "");
-    if (asteriskd_supervisor_message_fit(message, sizeof(message), written)) {
-        (void)asteriskd_log_line(&system->logger, ASTERISKD_LOG_LEVEL_WARNING,
-            ASTERISKD_COMPONENT_RUNTIME, ASTERISKD_LOG_EVENT_CAPABILITY_ADJUSTED, message);
-    }
-}
-
-static int system_clear_android_hotspot_offload(
-    struct asteriskd_system_supervisor *system,
-    enum asteriskd_hotspot_ipv6_offload_policy policy) {
-    bool required = policy == ASTERISKD_HOTSPOT_IPV6_OFFLOAD_REMOVE_PREF1_REQUIRED;
-    static const uint32_t priorities[] = {1U, 2U};
-    static const char *const priority_names[] = {"1", "2"};
-    size_t priority_count = required ? 1U : 2U;
-    DIR *directory = opendir("/sys/class/net");
-    if (directory == NULL) {
-        if (!required) system_log_optional_hotspot_offload_cleanup_failure(
-            system, NULL, NULL);
-        return required ? -1 : 0;
-    }
-    int result = 0;
-    struct dirent *entry;
-    while ((entry = readdir(directory)) != NULL) {
-        if (!system_hotspot_interface_selected(
-                &system->loaded_config.config, entry->d_name)) continue;
-        for (size_t priority = 0U; priority < priority_count; ++priority) {
-            if (system_clear_android_hotspot_offload_interface(
-                    system, entry->d_name, priorities[priority]) == 0) continue;
-            if (required) {
-                result = -1;
-                break;
-            }
-            system_log_optional_hotspot_offload_cleanup_failure(
-                system, entry->d_name, priority_names[priority]);
+// Both priorities are optional. Only a remaining Android filter at our priority
+// can prevent BPF2SOCKS from attaching its ingress filter on this link.
+static bool system_clear_tether(
+    struct asteriskd_system_supervisor *system, const char *name, uint32_t index) {
+    bool occupied = false;
+    for (uint32_t priority = 1U; priority <= 2U; ++priority) {
+        int result = asteriskd_supervisor_rtnl_clear_tether(index, priority);
+        if (result == 0) continue;
+        if (asteriskd_supervisor_interface_state(name, index) == 1) return false;
+        bool conflict = result > 0 && priority == ASTERISKD_HOTSPOT_TC_PRIORITY &&
+            system->loaded_config.config.mode == ASTERISKD_MODE_BPF2SOCKS;
+        if (conflict) occupied = true;
+        char message[192U];
+        int written = snprintf(message, sizeof(message),
+            "Android IPv6 tethering offload cleanup failed for %s pref %u, %s", name, priority,
+            conflict ? "BPF2SOCKS hotspot TC deferred" : "continuing");
+        if (asteriskd_supervisor_message_fit(message, sizeof(message), written)) {
+            (void)asteriskd_log_line(&system->logger, ASTERISKD_LOG_LEVEL_WARNING,
+                ASTERISKD_COMPONENT_NETWORK, ASTERISKD_LOG_EVENT_CAPABILITY_ADJUSTED, message);
         }
-        if (result != 0) break;
     }
-    (void)closedir(directory);
-    return result;
+    return occupied;
+}
+
+void asteriskd_supervisor_clear_tether(
+    struct asteriskd_system_supervisor *system, const char *name) {
+    uint32_t index = 0U;
+    int found = system_interface_index(name, &index);
+    if (found == 0)
+        (void)system_clear_tether(system, name, index);
+    else if (found < 0) {
+        (void)asteriskd_log_line(&system->logger, ASTERISKD_LOG_LEVEL_WARNING,
+            ASTERISKD_COMPONENT_NETWORK, ASTERISKD_LOG_EVENT_CAPABILITY_ADJUSTED,
+            "cannot resolve hotspot interface, skipping tether offload cleanup");
+    }
 }
 
 static int system_tc_slot_for_qdisc(struct asteriskd_system_supervisor *system,
@@ -606,47 +594,35 @@ static void system_forget_gone_hotspot_sysctls(struct asteriskd_system_superviso
 }
 
 int asteriskd_supervisor_reconcile_hotspot_tc(struct asteriskd_system_supervisor *system) {
-    bool bpf2socks = system->loaded_config.config.mode == ASTERISKD_MODE_BPF2SOCKS;
-    enum asteriskd_hotspot_ipv6_offload_policy offload_policy =
-        asteriskd_hotspot_ipv6_offload_policy_for(&system->loaded_config.config);
-    if (offload_policy != ASTERISKD_HOTSPOT_IPV6_OFFLOAD_KEEP &&
-        system_clear_android_hotspot_offload(system, offload_policy) != 0) return -1;
-    if (!bpf2socks) return 0;
-    system_forget_gone_hotspot_sysctls(system);
-    struct ifaddrs *addresses = NULL;
-    char error[128U];
-    if (system_getifaddrs(&addresses, error, sizeof(error)) != 0) {
-        asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_NETWORK, error);
-        return -1;
+    const struct asteriskd_config *config = &system->loaded_config.config;
+    if (!asteriskd_hotspot_tc_enabled(config)) return 0;
+    bool bpf2socks = config->mode == ASTERISKD_MODE_BPF2SOCKS;
+    if (bpf2socks) system_forget_gone_hotspot_sysctls(system);
+    struct if_nameindex *interfaces = if_nameindex();
+    if (!interfaces) {
+        char detail[128U];
+        asteriskd_error_format(
+            detail, sizeof(detail), "hotspot interface enumeration failed: errno=%d", errno);
+        // BPF2SOCKS needs the interface list to install its own filters.
+        if (bpf2socks) {
+            asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_NETWORK, detail);
+            return -1;
+        }
+        (void)asteriskd_log_line(&system->logger, ASTERISKD_LOG_LEVEL_WARNING,
+            ASTERISKD_COMPONENT_NETWORK, ASTERISKD_LOG_EVENT_CAPABILITY_ADJUSTED, detail);
+        return 0;
     }
-    char handled[ASTERISKD_MAX_ADDRESSES][ASTERISKD_MAX_INTERFACE_NAME];
-    size_t handled_count = 0U;
     int result = 0;
-    for (const struct ifaddrs *entry = addresses; entry != NULL; entry = entry->ifa_next) {
-        char name[ASTERISKD_MAX_INTERFACE_NAME];
-        if (!asteriskd_interface_base_name(entry->ifa_name, name) ||
-            !system_hotspot_interface_selected(&system->loaded_config.config, name)) continue;
-        bool duplicate = false;
-        for (size_t index = 0U; index < handled_count; ++index) {
-            if (strcmp(handled[index], name) == 0) duplicate = true;
-        }
-        if (duplicate) continue;
-        if (handled_count >= ASTERISKD_MAX_ADDRESSES) {
+    for (const struct if_nameindex *link = interfaces; link->if_index != 0U; ++link) {
+        if (!asteriskd_hotspot_interface_selected(config, link->if_name)) continue;
+        if (system_clear_tether(system, link->if_name, link->if_index)) continue;
+        if (bpf2socks &&
+            system_reconcile_hotspot_tc_interface(system, link->if_name, link->if_index) != 0) {
             result = -1;
             break;
         }
-        uint32_t interface_index = 0U;
-        int found = system_interface_index(name, &interface_index);
-        if (found == 1) continue;
-        if (found != 0 || asteriskd_copy_string(handled[handled_count],
-                sizeof(handled[handled_count]), name) != 0 ||
-            system_reconcile_hotspot_tc_interface(system, name, interface_index) != 0) {
-            result = -1;
-            break;
-        }
-        ++handled_count;
     }
-    freeifaddrs(addresses);
+    if_freenameindex(interfaces);
     return result;
 }
 

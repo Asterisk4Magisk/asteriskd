@@ -587,16 +587,28 @@ static int parse_network(
     size_t object,
     struct asteriskd_config *config) {
     static const char *const names[] = {
-        "enableIpv6", "disableSystemIpv6", "enableLocalDns", "enableFakeDns", "fakeDnsIpv4Pool",
-        "ignoredInterfaces", "virtualInterfaces", "hotspotInterfaces", "proxyPrivateCidrs",
-        "bypassPrivateCidrs", "appPolicy",
+        "enableIpv6",
+        "disableSystemIpv6",
+        "enableLocalDns",
+        "enableFakeDns",
+        "fakeDnsIpv4Pool",
+        "ignoredInterfaces",
+        "virtualInterfaces",
+        "hotspotInterfaces",
+        "proxyPrivateCidrs",
+        "bypassPrivateCidrs",
+        "appPolicy",
+        "enableFakeIcmp",
     };
-    size_t values[11];
-    if (object_fields(document, object, names, 11U, values) != 0 ||
+    size_t values[12];
+    if (object_fields_optional(document, object, names, 12U, 11U, values) != 0 ||
+        (values[11] != TOKEN_NONE &&
+            parse_bool(document, values[11], &config->enable_fake_icmp) != 0) ||
         parse_bool(document, values[0], &config->enable_ipv6) != 0 ||
         parse_bool(document, values[1], &config->disable_system_ipv6) != 0 ||
         parse_bool(document, values[2], &config->enable_local_dns) != 0 ||
-        parse_bool(document, values[3], &config->enable_fake_dns) != 0) return -1;
+        parse_bool(document, values[3], &config->enable_fake_dns) != 0)
+        return -1;
     if (document->tokens[values[4]].type != ASTERISKD_JSON_NULL) {
         config->has_fake_dns_ipv4_pool = true;
         if (copy_string(document, values[4], config->fake_dns_ipv4_pool, sizeof(config->fake_dns_ipv4_pool)) != 0) return -1;
@@ -1053,15 +1065,17 @@ static int validate_cross_fields(struct asteriskd_config *config) {
         if (helper_ipv6 != hev->has_ipv6_address || (helper_ipv6 && hev->mtu < 1280U)) return -1;
     }
     if (asteriskd_mode_core_managed(config->mode) &&
-        (config->enable_local_dns || config->enable_fake_dns || config->has_fake_dns_ipv4_pool ||
-         config->ignored_interface_count != 0U || config->virtual_interface_count != 0U ||
-         (config->mode == ASTERISKD_MODE_EBPF && config->hotspot_interface_count != 0U) ||
-         config->proxy_private_cidr_count != 0U ||
-         config->bypass_private_cidr_count != 0U || config->app_policy_mode != ASTERISKD_APP_POLICY_GLOBAL ||
-         config->uid_count != 0U || config->bypass_uid_count != 0U || config->has_direct_cidr_paths ||
-         config->matcher.enabled || config->helper.type != ASTERISKD_HELPER_NONE ||
-         config->has_transparent_port || config->has_stats_api ||
-         (config->mode == ASTERISKD_MODE_EBPF && config->has_tunnel_name))) return -1;
+        (config->enable_fake_icmp || config->enable_local_dns || config->enable_fake_dns ||
+            config->has_fake_dns_ipv4_pool || config->ignored_interface_count != 0U ||
+            config->virtual_interface_count != 0U ||
+            (config->mode == ASTERISKD_MODE_EBPF && config->hotspot_interface_count != 0U) ||
+            config->proxy_private_cidr_count != 0U || config->bypass_private_cidr_count != 0U ||
+            config->app_policy_mode != ASTERISKD_APP_POLICY_GLOBAL || config->uid_count != 0U ||
+            config->bypass_uid_count != 0U || config->has_direct_cidr_paths ||
+            config->matcher.enabled || config->helper.type != ASTERISKD_HELPER_NONE ||
+            config->has_transparent_port || config->has_stats_api ||
+            (config->mode == ASTERISKD_MODE_EBPF && config->has_tunnel_name)))
+        return -1;
     return 0;
 }
 

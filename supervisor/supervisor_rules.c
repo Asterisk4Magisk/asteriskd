@@ -924,10 +924,12 @@ int asteriskd_supervisor_network_effect_dispatch(void *opaque,
     const struct asteriskd_network_effect_request *request,
     char *error, size_t error_size) {
     struct asteriskd_system_supervisor *system = opaque;
-    if (request == NULL ||
-        request->effect.kind != ASTERISKD_EFFECT_SYSCTL) {
-        return ASTERISKD_STATE_INVALID;
+    if (!request) return ASTERISKD_STATE_INVALID;
+    if (request->clear_tether) {
+        asteriskd_supervisor_clear_tether(system, request->tether_interface);
+        return 0;
     }
+    if (request->effect.kind != ASTERISKD_EFFECT_SYSCTL) return ASTERISKD_STATE_INVALID;
     const struct asteriskd_sysctl_resource *sysctl = &request->effect.resource.sysctl;
     char message[160U];
     uint8_t current = 0U;
@@ -1022,10 +1024,8 @@ int asteriskd_supervisor_effect_rules(
             asteriskd_dns_monotime() + SYSTEM_DNS_TRANSITION_BUDGET_MILLIS;
     if (asteriskd_supervisor_dns_prepare(system) != 0) return -1;
     if (system->network_opened && !system->network.no_op) {
-        int64_t now = 0;
         char error[128U];
-        if (asteriskd_supervisor_runtime_clock(system, &now) != 0 ||
-            asteriskd_network_handle(&system->network, (uint64_t)now, error, sizeof(error)) != 0 ||
+        if (asteriskd_supervisor_drain_network(system, error, sizeof(error)) != 0 ||
             asteriskd_network_apply_immediate(&system->network, error, sizeof(error)) != 0)
             return -1;
     }

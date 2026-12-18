@@ -32,6 +32,7 @@ static int network_reopen(
 #define ASTERISKD_RTN_UNICAST 1U
 #define ASTERISKD_RTM_NEWRULE 32U
 #define ASTERISKD_RTM_DELRULE 33U
+#define ASTERISKD_RTM_NEWTFILTER 44U
 #define ASTERISKD_IFLA_IFNAME 3U
 #define ASTERISKD_IFA_ADDRESS 1U
 #define ASTERISKD_IFA_LOCAL 2U
@@ -92,21 +93,34 @@ static uint32_t required_groups(const struct asteriskd_config *config) {
     return groups;
 }
 
-static int network_socket_open(struct asteriskd_network_runtime *runtime, int *fd) {
+static int network_open_groups(
+    struct asteriskd_network_runtime *runtime, uint32_t groups, int *fd) {
     const struct asteriskd_network_backend *backend = runtime->backend;
     const unsigned flags = ASTERISKD_NETWORK_SOCKET_RAW | ASTERISKD_NETWORK_SOCKET_NONBLOCK |
         ASTERISKD_NETWORK_SOCKET_CLOEXEC;
-    if (runtime->ipv6_fallback) {
-        uint32_t optional = runtime->groups | ASTERISKD_NETWORK_GROUP_IPV6_ROUTE |
-            ASTERISKD_NETWORK_GROUP_IPV6_RULE;
+    // A kernel that denies TC notifications must still be able to monitor addresses and routes.
+    if (asteriskd_hotspot_tc_enabled(runtime->config)) {
+        uint32_t optional = groups | ASTERISKD_NETWORK_GROUP_TC;
         if (backend->open(backend->context, optional, ASTERISKD_NETWORK_RECEIVE_BUFFER_SIZE,
                 flags, fd) == 0 && *fd >= 0) {
+            runtime->groups = optional;
             return 0;
         }
+    }
+    runtime->groups = groups;
+    return backend->open(
+        backend->context, groups, ASTERISKD_NETWORK_RECEIVE_BUFFER_SIZE, flags, fd);
+}
+
+static int network_socket_open(struct asteriskd_network_runtime *runtime, int *fd) {
+    uint32_t groups = required_groups(runtime->config);
+    if (runtime->ipv6_fallback) {
+        uint32_t optional =
+            groups | ASTERISKD_NETWORK_GROUP_IPV6_ROUTE | ASTERISKD_NETWORK_GROUP_IPV6_RULE;
+        if (network_open_groups(runtime, optional, fd) == 0 && *fd >= 0) return 0;
         runtime->ipv6_fallback = false;
     }
-    return backend->open(backend->context, runtime->groups, ASTERISKD_NETWORK_RECEIVE_BUFFER_SIZE,
-        flags, fd);
+    return network_open_groups(runtime, groups, fd);
 }
 
 int asteriskd_network_open(
@@ -222,18 +236,50 @@ static size_t align4(size_t value) {
     return (value + 3U) & ~((size_t)3U);
 }
 
-static bool hotspot_interface(const struct asteriskd_config *config, const char *name) {
-    for (size_t index = 0U; index < config->hotspot_interface_count; ++index) {
-        if (asteriskd_interface_matches_selector(
-                name, config->hotspot_interfaces[index])) return true;
+static struct asteriskd_network_effect_request *network_new_request(
+    struct asteriskd_network_runtime *runtime) {
+    if (runtime->immediate_request_count == runtime->immediate_request_capacity) {
+        size_t grown = runtime->immediate_request_capacity == 0U
+            ? 16U
+            : runtime->immediate_request_capacity * 2U;
+        struct asteriskd_network_effect_request *resized = grown > SIZE_MAX / sizeof(*resized)
+            ? NULL
+            : realloc(runtime->immediate_requests, grown * sizeof(*resized));
+        if (!resized) return NULL;
+        runtime->immediate_requests = resized;
+        runtime->immediate_request_capacity = grown;
     }
-    return false;
+    return &runtime->immediate_requests[runtime->immediate_request_count++];
+}
+
+// Tethering can reattach before PREROUTING. Never wait for the address debounce timer.
+static int network_record_tether_filter(
+    struct asteriskd_network_runtime *runtime, const unsigned char *payload, size_t length) {
+    struct asteriskd_tc_tether_filter filter;
+    int match = asteriskd_tc_decode_tether_filter(payload, length, &filter);
+    if (match <= 0) return match;
+    char name[ASTERISKD_MAX_INTERFACE_NAME];
+    if (runtime->backend->interface_name(
+            runtime->backend->context, filter.interface_index, name, sizeof(name)) != 0 ||
+        !asteriskd_interface_name_valid(name))
+        return -1;
+    if (!asteriskd_hotspot_interface_selected(runtime->config, name)) return 0;
+    for (size_t i = 0U; i < runtime->immediate_request_count; ++i) {
+        const struct asteriskd_network_effect_request *pending = &runtime->immediate_requests[i];
+        if (pending->clear_tether && strcmp(pending->tether_interface, name) == 0) return 0;
+    }
+    struct asteriskd_network_effect_request *request = network_new_request(runtime);
+    if (!request) return ASTERISKD_CONFIG_NO_MEMORY;
+    request->clear_tether = true;
+    return asteriskd_copy_string(
+        request->tether_interface, sizeof(request->tether_interface), name);
 }
 
 static struct asteriskd_network_effect_request *pending_ipv6_request(
     struct asteriskd_network_runtime *runtime, const char *interface_name,
     uint32_t interface_index) {
     for (size_t index = 0U; index < runtime->immediate_request_count; ++index) {
+        if (runtime->immediate_requests[index].clear_tether) continue;
         struct asteriskd_sysctl_resource *sysctl =
             &runtime->immediate_requests[index].effect.resource.sysctl;
         if (sysctl->sysctl_id == ASTERISKD_SYSCTL_DISABLE_IPV6 &&
@@ -251,19 +297,8 @@ static int queue_ipv6_request(
     uint32_t interface_index, bool restore) {
     struct asteriskd_network_effect_request *request =
         pending_ipv6_request(runtime, interface_name, interface_index);
-    if (request == NULL) {
-        if (runtime->immediate_request_count == runtime->immediate_request_capacity) {
-            size_t grown = runtime->immediate_request_capacity == 0U
-                ? 16U : runtime->immediate_request_capacity * 2U;
-            struct asteriskd_network_effect_request *resized =
-                grown > SIZE_MAX / sizeof(*resized)
-                    ? NULL : realloc(runtime->immediate_requests, grown * sizeof(*resized));
-            if (resized == NULL) return ASTERISKD_CONFIG_NO_MEMORY;
-            runtime->immediate_requests = resized;
-            runtime->immediate_request_capacity = grown;
-        }
-        request = &runtime->immediate_requests[runtime->immediate_request_count++];
-    }
+    if (!request) request = network_new_request(runtime);
+    if (!request) return ASTERISKD_CONFIG_NO_MEMORY;
     memset(request, 0, sizeof(*request));
     request->effect.kind = ASTERISKD_EFFECT_SYSCTL;
     request->effect.resource.sysctl.sysctl_id = ASTERISKD_SYSCTL_DISABLE_IPV6;
@@ -413,7 +448,7 @@ static int record_address_message(
         if (security != 0) return ASTERISKD_CONFIG_IO;
     }
     bool relevant = asteriskd_interface_tracked(runtime->config, interface_name) ||
-        hotspot_interface(runtime->config, interface_name);
+        asteriskd_hotspot_interface_selected(runtime->config, interface_name);
     if (!relevant) return 0;
     if (!known_address_update(runtime, interface_index, family, address, address_length,
             message_type == ASTERISKD_RTM_DELADDR)) return 0;
@@ -468,7 +503,7 @@ static int record_link_message(
             runtime, interface_name, (uint32_t)signed_index);
         if (security != 0) return ASTERISKD_CONFIG_IO;
     }
-    if (!hotspot_interface(runtime->config, interface_name)) return 0;
+    if (!asteriskd_hotspot_interface_selected(runtime->config, interface_name)) return 0;
     struct asteriskd_network_event event;
     memset(&event, 0, sizeof(event));
     event.action = message_type == ASTERISKD_RTM_DELLINK ?
@@ -778,7 +813,8 @@ uint32_t asteriskd_netd_uplink(struct asteriskd_network_runtime *runtime, uint32
         runtime->netd_networks, runtime->netd_network_count, runtime->default_table);
     if (!network || network->net_id == UINT32_MAX || !netd_network_is_data(runtime, network) ||
         !asteriskd_interface_tracked(runtime->config, network->interface_name) ||
-        hotspot_interface(runtime->config, network->interface_name)) return 0U;
+        asteriskd_hotspot_interface_selected(runtime->config, network->interface_name))
+        return 0U;
     *net_id = network->net_id;
     return netd_network_index(network);
 }
@@ -1041,13 +1077,17 @@ static int parse_datagram(
         } else if (header.type == ASTERISKD_RTM_NEWLINK || header.type == ASTERISKD_RTM_DELLINK) {
             result = record_link_message(
                 runtime, bytes + offset, header.length, header.type, now_milliseconds);
+        } else if (header.type == ASTERISKD_RTM_NEWTFILTER &&
+            (runtime->groups & ASTERISKD_NETWORK_GROUP_TC) != 0U) {
+            result = network_record_tether_filter(
+                runtime, bytes + offset + sizeof(header), header.length - sizeof(header));
         } else if (header.type == ASTERISKD_RTM_NEWRULE || header.type == ASTERISKD_RTM_DELRULE) {
             result = record_rule_message(
                 runtime, bytes + offset, header.length, header.type, now_milliseconds);
         } else if (runtime->ipv6_fallback &&
             (header.type == ASTERISKD_RTM_NEWROUTE || header.type == ASTERISKD_RTM_DELROUTE) &&
-            fallback_route_event(runtime, bytes + offset + sizeof(header),
-                header.length - sizeof(header))) {
+            fallback_route_event(
+                runtime, bytes + offset + sizeof(header), header.length - sizeof(header))) {
             asteriskd_network_schedule_ipv6(runtime, now_milliseconds);
         }
         if (result == ASTERISKD_CONFIG_IO) return result;

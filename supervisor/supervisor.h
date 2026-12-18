@@ -312,8 +312,8 @@ int asteriskd_supervisor_rtnl_ip(struct asteriskd_system_supervisor *system,
     size_t argument_count, bool capture, int *exit_status);
 int asteriskd_supervisor_rtnl_route_render(struct asteriskd_system_supervisor *system,
     enum asteriskd_ip_family family, const uint32_t *tables, size_t table_count);
-int asteriskd_supervisor_rtnl_tether_offload(struct asteriskd_system_supervisor *system,
-    uint32_t interface_index, uint32_t priority, bool remove, bool *present);
+// 0 if clear, 1 if an Android tether filter remains, -1 if the probe failed.
+int asteriskd_supervisor_rtnl_clear_tether(uint32_t interface_index, uint32_t priority);
 
 /* supervisor/supervisor_xtables.c */
 const char *asteriskd_supervisor_table_name(enum asteriskd_ip_table table);
@@ -432,6 +432,8 @@ int asteriskd_supervisor_effect_start_matcher(void *opaque);
 int asteriskd_supervisor_effect_start_helper(
     void *opaque, struct asteriskd_child_identity *identity);
 int asteriskd_supervisor_effect_open_network(void *opaque);
+int asteriskd_supervisor_drain_network(
+    struct asteriskd_system_supervisor *system, char *error, size_t error_size);
 int asteriskd_supervisor_collect_local_address_set(
     struct asteriskd_system_supervisor *system,
     int family,
@@ -448,6 +450,7 @@ int asteriskd_supervisor_reconcile_iptables_local_bypass(
 int asteriskd_supervisor_reconcile_b2s_local_maps(
     struct asteriskd_system_supervisor *system, bool ipv6_only);
 int asteriskd_supervisor_refresh_local_ipv6(struct asteriskd_system_supervisor *system);
+void asteriskd_supervisor_clear_tether(struct asteriskd_system_supervisor *, const char *);
 int asteriskd_supervisor_reconcile_hotspot_tc(struct asteriskd_system_supervisor *system);
 
 /* supervisor/supervisor_reconcile.c */

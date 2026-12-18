@@ -50,43 +50,48 @@ static struct asteriskd_traffic_hook_group *transaction_add_hook_group(
     return group;
 }
 
-static int transaction_add_hook(struct asteriskd_traffic_hook_group *group,
-    enum asteriskd_builtin_chain builtin, bool insert_at_head,
-    enum asteriskd_hook_verdict verdict, bool udp53, const char *target) {
-    if (group == NULL || group->hook_count >= ASTERISKD_RULE_TRANSACTION_MAX_HOOKS) {
+int asteriskd_rules_add_jump(struct asteriskd_traffic_hook_group *group,
+    enum asteriskd_builtin_chain builtin, bool insert_at_head, enum asteriskd_hook_match match,
+    const char *target) {
+    if (!group || group->hook_count >= ASTERISKD_RULE_TRANSACTION_MAX_HOOKS)
         return ASTERISKD_CONFIG_INVALID;
-    }
     struct asteriskd_traffic_hook *hook = &group->hooks[group->hook_count++];
     hook->builtin_chain = builtin;
     hook->insert_at_head = insert_at_head;
-    hook->dns_destination_protocol = udp53 ? ASTERISKD_DNS_UDP : ASTERISKD_DNS_NONE;
-    hook->verdict = verdict;
-    if (verdict == ASTERISKD_HOOK_JUMP) {
-        return asteriskd_copy_string(hook->jump_target, sizeof(hook->jump_target), target);
-    }
-    return target == NULL ? 0 : ASTERISKD_CONFIG_INVALID;
+    hook->match = match;
+    hook->verdict = ASTERISKD_HOOK_JUMP;
+    return asteriskd_copy_string(hook->jump_target, sizeof(hook->jump_target), target);
 }
 
-static int transaction_add_fake_dns(
-    struct asteriskd_rule_transaction_plan *plan) {
+static int transaction_add_echo(
+    struct asteriskd_rule_transaction_plan *plan, enum asteriskd_ip_family family, bool hotspot) {
+    bool ipv6 = family == ASTERISKD_IP_FAMILY_IPV6;
+    enum asteriskd_ip_table table = ipv6 ? ASTERISKD_IP_TABLE_MANGLE : ASTERISKD_IP_TABLE_NAT;
+    enum asteriskd_chain_id chain = ipv6 ? ASTERISKD_CHAIN_FAKE_ICMP6 : ASTERISKD_CHAIN_FAKE_DNS;
+    enum asteriskd_rule_id rule =
+        ipv6 ? ASTERISKD_RULE_FAKE_ICMP6_ENTRY : ASTERISKD_RULE_FAKE_DNS_ENTRY;
     const struct asteriskd_owned_resource_catalog *catalog =
         asteriskd_owned_resource_catalog();
-    const char *output = catalog->fake_dns_output_chain;
-    const char *prerouting = catalog->fake_dns_prerouting_chain;
-    struct asteriskd_private_chain_group *group = transaction_add_private_group(plan,
-        ASTERISKD_IP_FAMILY_IPV4, ASTERISKD_IP_TABLE_NAT, ASTERISKD_CHAIN_FAKE_DNS);
-    if (group == NULL || asteriskd_copy_string(group->names[0], ASTERISKD_MAX_CHAIN_NAME, output) != 0 ||
-        asteriskd_copy_string(group->names[1], ASTERISKD_MAX_CHAIN_NAME, prerouting) != 0) {
+    const char *output = ipv6 ? catalog->fake_icmp6_output_chain : catalog->fake_dns_output_chain;
+    const char *prerouting =
+        ipv6 ? catalog->fake_icmp6_prerouting_chain : catalog->fake_dns_prerouting_chain;
+    struct asteriskd_private_chain_group *group =
+        transaction_add_private_group(plan, family, table, chain);
+    if (group == NULL ||
+        asteriskd_copy_string(group->names[0], ASTERISKD_MAX_CHAIN_NAME, output) != 0 ||
+        (hotspot &&
+            asteriskd_copy_string(group->names[1], ASTERISKD_MAX_CHAIN_NAME, prerouting) != 0)) {
         return ASTERISKD_CONFIG_INVALID;
     }
-    group->name_count = 2U;
-    struct asteriskd_traffic_hook_group *hooks = transaction_add_hook_group(plan,
-        ASTERISKD_IP_FAMILY_IPV4, ASTERISKD_IP_TABLE_NAT,
-        ASTERISKD_CHAIN_FAKE_DNS, ASTERISKD_RULE_FAKE_DNS_ENTRY);
-    if (transaction_add_hook(hooks, ASTERISKD_BUILTIN_OUTPUT, true,
-            ASTERISKD_HOOK_JUMP, false, output) != 0 ||
-        transaction_add_hook(hooks, ASTERISKD_BUILTIN_PREROUTING, true,
-            ASTERISKD_HOOK_JUMP, false, prerouting) != 0) return ASTERISKD_CONFIG_INVALID;
+    group->name_count = hotspot ? 2U : 1U;
+    struct asteriskd_traffic_hook_group *hooks =
+        transaction_add_hook_group(plan, family, table, chain, rule);
+    enum asteriskd_hook_match match = ipv6 ? ASTERISKD_HOOK_ICMP6 : ASTERISKD_HOOK_ANY;
+    if (asteriskd_rules_add_jump(hooks, ASTERISKD_BUILTIN_OUTPUT, true, match, output) != 0 ||
+        (hotspot &&
+            asteriskd_rules_add_jump(
+                hooks, ASTERISKD_BUILTIN_PREROUTING, true, match, prerouting) != 0))
+        return ASTERISKD_CONFIG_INVALID;
     return 0;
 }
 
@@ -115,8 +120,8 @@ static int transaction_add_stats_guard(
         plan, ASTERISKD_IP_FAMILY_IPV4, ASTERISKD_IP_TABLE_FILTER,
         ASTERISKD_CHAIN_STATS_GUARD, ASTERISKD_RULE_STATS_GUARD_ENTRY);
     if (hook == NULL) return ASTERISKD_CONFIG_INVALID;
-    return transaction_add_hook(hook, ASTERISKD_BUILTIN_OUTPUT, true,
-        ASTERISKD_HOOK_JUMP, false, chain_name);
+    return asteriskd_rules_add_jump(
+        hook, ASTERISKD_BUILTIN_OUTPUT, true, ASTERISKD_HOOK_ANY, chain_name);
 }
 
 static bool stats_guard_is_last_output_head_hook(
@@ -181,8 +186,18 @@ int asteriskd_rule_transaction_plan_build(const struct asteriskd_config *config,
             return ASTERISKD_CONFIG_INVALID;
         }
     }
-    if (config->enable_fake_dns && transaction_add_fake_dns(plan) != 0) {
-        return ASTERISKD_CONFIG_INVALID;
+    bool hotspot = config->hotspot_interface_count != 0U;
+    if (config->enable_fake_icmp) {
+        if (transaction_add_echo(plan, ASTERISKD_IP_FAMILY_IPV4, hotspot) != 0 ||
+            transaction_add_echo(plan, ASTERISKD_IP_FAMILY_IPV6, hotspot) != 0)
+            return ASTERISKD_CONFIG_INVALID;
+        if (config->enable_ipv6 &&
+            asteriskd_rules_add_icmp6_route(plan, config->mode == ASTERISKD_MODE_TPROXY) != 0)
+            return ASTERISKD_CONFIG_INVALID;
+    } else if (config->enable_fake_dns) {
+        // The legacy FakeIP redirect also applies to unselected incoming interfaces.
+        if (transaction_add_echo(plan, ASTERISKD_IP_FAMILY_IPV4, true) != 0)
+            return ASTERISKD_CONFIG_INVALID;
     }
     if (transaction_add_stats_guard(plan, config) != 0) {
         return ASTERISKD_CONFIG_INVALID;
