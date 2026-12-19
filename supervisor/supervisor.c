@@ -263,6 +263,8 @@ static int system_runtime_prepare(
         system_runtime_add_source(builder, system->tc_netlink_fd, POLLIN,
             ASTERISKD_POLL_TC_NETLINK, 0U,
             system->tc_netlink_sequence) != 0) return -1;
+    if (system->network_opened && system->network.root_egress_pending)
+        system_runtime_min_deadline(deadline, system->network.root_egress_deadline);
     uint64_t network_deadline = 0U;
     if (system->ipv6_initial_sync && asteriskd_supervisor_ipv6_sync_ready(system)) {
         system_runtime_min_deadline(deadline, 0U);
@@ -548,6 +550,12 @@ static int system_runtime_expire(
     }
     if (system->logger.opened && system->logger.failed) {
         asteriskd_supervisor_runtime_fatal(delta, ASTERISKD_COMPONENT_LOG, "log write failed");
+    }
+    if (system->network_opened && system->network.root_egress_pending &&
+        (uint64_t)now >= system->network.root_egress_deadline) {
+        if (!system->cleanup_in_progress)
+            asteriskd_supervisor_root_egress(system, system->network.root_egress_pending);
+        system->network.root_egress_pending = 0U;
     }
     uint64_t network_deadline = 0U;
     if (system->network_opened &&
@@ -1344,7 +1352,8 @@ static int system_effect_close_network(void *opaque) {
         asteriskd_supervisor_ipv6_fallback_clear(system);
     int result = system->network_opened ? asteriskd_network_close(&system->network) : 0;
     system->network_opened = false;
-    return system->ipv6_cleanup_required ? -1 : result;
+    asteriskd_supervisor_root_egress(system, system->root_egress_owned);
+    return system->ipv6_cleanup_required || system->root_egress_owned ? -1 : result;
 }
 
 static int system_effect_restore_best_effort(void *opaque) {
@@ -1749,6 +1758,7 @@ static int system_runtime_run(const char *config_path, bool initial_start, bool 
         return 1;
     }
     asteriskd_supervisor_ipv6_fallback_clear(&system);
+    asteriskd_supervisor_root_egress(&system, ASTERISKD_NETWORK_RULE_GROUPS);
     asteriskd_control_server_enable_accepting(system.control, true);
     struct asteriskd_runtime_effect_backend effects = system_runtime_effects(&system);
     int status = 0;

@@ -105,7 +105,9 @@ int asteriskd_supervisor_effect_open_network(void *opaque) {
     system->network_effect_sink.context = system;
     if (asteriskd_network_set_effect_sink(
             &system->network, &system->network_effect_sink) != 0) return -1;
-    return asteriskd_supervisor_sync_ipv6_guard(system);
+    if (asteriskd_supervisor_sync_ipv6_guard(system) != 0) return -1;
+    asteriskd_supervisor_root_egress(system, system->network.groups);
+    return 0;
 }
 
 int asteriskd_supervisor_drain_network(

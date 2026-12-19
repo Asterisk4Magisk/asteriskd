@@ -262,6 +262,19 @@ address refresh IPv6 local bypass rules or the BPF IPv6 local address map.
 IPv6 fallback route and rule events alone only refresh the fallback. IPv6
 guard events alone use the immediate effect path.
 
+Every active ROOT mode, including core-managed TUN and eBPF, follows netd's
+priority `31000` default table for IPv4 and, when enabled, IPv6. A supplemental
+rule at `31989` matches only local traffic with `iif lo`, `uidrange 0-0` and
+`fwmark 0x0/0xffffffff`. This includes other unmarked root processes. Normal
+Android rules take precedence. The supplement can carry core connections while
+Android is still validating a new network.
+
+The supervisor snapshots the rules after subscribing and coalesces changes to
+`31000` for 1500 ms on the same reactor. Missing or ambiguous defaults withdraw
+the supplement. Pause and stop remove it immediately. Startup cleanup identifies
+stale rules by their selectors and protocol `0xa5`. Systems without `31000`
+keep their original routing.
+
 TPROXY and TUN2SOCKS use priority `12999` for IPv4 and IPv6 proxy marks,
 including intercepted DNS. With `enableIpv6`, these modes and BPF2SOCKS can
 supply an IPv6 source on an unrestricted IPv4-only default uplink. The

@@ -77,6 +77,7 @@ struct asteriskd_resource_operation;
 /* Both normal and DNS proxy marks must precede Android's explicit network rule. */
 #define ASTERISKD_ROUTE_RULE_PRIORITY 12999U
 #define ASTERISKD_ICMP6_RULE_PRIORITY 8990U
+#define ASTERISKD_ROOT_EGRESS_PRIORITY 31989U
 #define ASTERISKD_IPV6_FALLBACK_PRIORITY 31990U
 #define ASTERISKD_IPV6_FALLBACK_TABLE 28661U
 #define ASTERISKD_TPROXY_TABLE 160U
@@ -2365,9 +2366,12 @@ const struct asteriskd_bpf_program_backend *asteriskd_system_bpf_program_backend
 #define ASTERISKD_NETWORK_GROUP_LINK UINT32_C(0x00000001)
 #define ASTERISKD_NETWORK_GROUP_TC UINT32_C(0x00000008)
 #define ASTERISKD_NETWORK_GROUP_IPV4_ADDRESS UINT32_C(0x00000010)
+#define ASTERISKD_NETWORK_GROUP_IPV4_RULE UINT32_C(0x00000080)
 #define ASTERISKD_NETWORK_GROUP_IPV6_ADDRESS UINT32_C(0x00000100)
 #define ASTERISKD_NETWORK_GROUP_IPV6_ROUTE UINT32_C(0x00000400)
 #define ASTERISKD_NETWORK_GROUP_IPV6_RULE UINT32_C(0x00040000)
+#define ASTERISKD_NETWORK_RULE_GROUPS \
+    (ASTERISKD_NETWORK_GROUP_IPV4_RULE | ASTERISKD_NETWORK_GROUP_IPV6_RULE)
 #define ASTERISKD_NETWORK_RECEIVE_BUFFER_SIZE (1024U * 1024U)
 #define ASTERISKD_NETWORK_SOCKET_RAW UINT32_C(0x1)
 #define ASTERISKD_NETWORK_SOCKET_NONBLOCK UINT32_C(0x2)
@@ -2438,6 +2442,8 @@ struct asteriskd_network_runtime {
     struct asteriskd_netd_rule *netd_rules;
     bool netd_network_overflow;
     bool ipv6_guard_resync;
+    uint32_t root_egress_pending;
+    uint64_t root_egress_deadline;
     bool ipv6_fallback;
     unsigned ipv6_failures;
     bool full_reconcile_pending;

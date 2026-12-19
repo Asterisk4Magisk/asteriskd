@@ -37,6 +37,7 @@ static int network_reopen(
 #define ASTERISKD_IFA_ADDRESS 1U
 #define ASTERISKD_IFA_LOCAL 2U
 #define ASTERISKD_NLA_TYPE_MASK 0x3fffU
+#define ASTERISKD_AF_INET 2U
 #define ASTERISKD_AF_INET6 10U
 #define ASTERISKD_FIB_RULE_HEADER_SIZE 12U
 #define ASTERISKD_FR_ACT_TO_TBL 1U
@@ -114,12 +115,18 @@ static int network_open_groups(
 
 static int network_socket_open(struct asteriskd_network_runtime *runtime, int *fd) {
     uint32_t groups = required_groups(runtime->config);
+    uint32_t egress = asteriskd_root_egress_groups(runtime->config);
+    // Share the existing socket, including in modes where the core owns traffic.
+    uint32_t optional = groups | egress;
+    if (runtime->ipv6_fallback) optional |= ASTERISKD_NETWORK_GROUP_IPV6_ROUTE;
+    if (network_open_groups(runtime, optional, fd) == 0 && *fd >= 0) return 0;
     if (runtime->ipv6_fallback) {
-        uint32_t optional =
-            groups | ASTERISKD_NETWORK_GROUP_IPV6_ROUTE | ASTERISKD_NETWORK_GROUP_IPV6_RULE;
+        optional = groups | ASTERISKD_NETWORK_GROUP_IPV6_ROUTE | ASTERISKD_NETWORK_GROUP_IPV6_RULE;
         if (network_open_groups(runtime, optional, fd) == 0 && *fd >= 0) return 0;
         runtime->ipv6_fallback = false;
+        if (network_open_groups(runtime, groups | egress, fd) == 0 && *fd >= 0) return 0;
     }
+    if (!groups) return -1;
     return network_open_groups(runtime, groups, fd);
 }
 
@@ -138,7 +145,6 @@ int asteriskd_network_open(
     runtime->fd = -1;
     runtime->config = config;
     runtime->backend = backend;
-    runtime->groups = required_groups(config);
     runtime->ipv6_fallback = config->enable_ipv6 && !config->disable_system_ipv6 &&
         !asteriskd_mode_core_managed(config->mode);
     runtime->pending_batch_storage = calloc(1U, sizeof(*runtime->pending_batch_storage));
@@ -147,12 +153,13 @@ int asteriskd_network_open(
         asteriskd_error_copy(error, error_size, "network runtime allocation failed");
         return ASTERISKD_CONFIG_NO_MEMORY;
     }
-    if (runtime->groups == 0U) {
-        runtime->no_op = true;
-        return 0;
-    }
     int fd = -1;
     if (network_socket_open(runtime, &fd) != 0 || fd < 0) {
+        if (!required_groups(config)) {
+            runtime->groups = 0U;
+            runtime->no_op = true;
+            return 0;
+        }
         free(runtime->pending_batch_storage);
         memset(runtime, 0, sizeof(*runtime));
         asteriskd_error_copy(error, error_size, "network socket open failed");
@@ -215,6 +222,8 @@ static int network_note(
     }
     if (integrity_loss) {
         runtime->integrity_loss = true;
+        runtime->root_egress_pending = ASTERISKD_NETWORK_RULE_GROUPS;
+        runtime->root_egress_deadline = now_milliseconds + ASTERISKD_SYNC_DEBOUNCE_MILLIS;
         batch->truncated = true;
         changed = true;
         // A lost removal could leave a stale entry that suppresses a later re-add.
@@ -565,7 +574,8 @@ int asteriskd_netd_parse_rule(
     }
     const unsigned char *info = message + sizeof(struct network_nlmsg_header);
     // fib_rule_hdr: family, dst_len, src_len, tos, table, res1, res2, action, flags.
-    if (info[0] != ASTERISKD_AF_INET6 || info[7] != ASTERISKD_FR_ACT_TO_TBL) return 0;
+    if (info[0] != ASTERISKD_AF_INET && info[0] != ASTERISKD_AF_INET6) return 0;
+    rule->family = info[0];
     rule->destination_prefix = info[1];
     rule->source_prefix = info[2];
     rule->tos = info[3];
@@ -591,7 +601,7 @@ int asteriskd_netd_parse_rule(
         switch (type & ASTERISKD_NLA_TYPE_MASK) {
             case ASTERISKD_FRA_DST:
             case ASTERISKD_FRA_SRC:
-                if (payload_length != 16U) return -1;
+                if (payload_length != (rule->family == ASTERISKD_AF_INET ? 4U : 16U)) return -1;
                 memcpy((type & ASTERISKD_NLA_TYPE_MASK) == ASTERISKD_FRA_DST
                         ? rule->destination : rule->source,
                     payload, payload_length);
@@ -646,7 +656,10 @@ int asteriskd_netd_parse_rule(
                 break;
             }
             case ASTERISKD_FRA_PAD:
+                break;
             case ASTERISKD_FRA_PROTOCOL:
+                if (payload_length != 1U) return -1;
+                rule->protocol = payload[0];
                 break;
             default:
                 rule->other_selectors = true;
@@ -654,7 +667,8 @@ int asteriskd_netd_parse_rule(
         }
         offset += align4(length);
     }
-    if (table <= ASTERISKD_NETD_TABLE_OFFSET || table >= ASTERISKD_NETD_LOCAL_TABLE_OFFSET) {
+    if (info[7] != ASTERISKD_FR_ACT_TO_TBL ||
+        table <= ASTERISKD_NETD_TABLE_OFFSET || table >= ASTERISKD_NETD_LOCAL_TABLE_OFFSET) {
         return 0;
     }
     rule->table = table;
@@ -873,11 +887,20 @@ static int record_rule_message(
     const unsigned char *message,
     size_t message_length,
     uint16_t message_type, uint64_t now) {
+    struct netd_rule rule;
+    if (asteriskd_netd_parse_rule(message, message_length, &rule) != 0) return -1;
+    uint32_t group = rule.family == ASTERISKD_AF_INET ?
+        ASTERISKD_NETWORK_GROUP_IPV4_RULE : ASTERISKD_NETWORK_GROUP_IPV6_RULE;
+    if (rule.priority == ASTERISKD_NETD_DEFAULT_PRIORITY &&
+        (group & asteriskd_root_egress_groups(runtime->config))) {
+        if (now > UINT64_MAX - ASTERISKD_SYNC_DEBOUNCE_MILLIS) return -1;
+        runtime->root_egress_pending |= group;
+        runtime->root_egress_deadline = now + ASTERISKD_SYNC_DEBOUNCE_MILLIS;
+    }
+    if (rule.family != ASTERISKD_AF_INET6) return 0;
     if (!runtime->config->disable_system_ipv6 &&
         (!runtime->ipv6_fallback ||
             (runtime->deadline_present && !runtime->ipv6_failures))) return 0;
-    struct netd_rule rule;
-    if (asteriskd_netd_parse_rule(message, message_length, &rule) != 0) return -1;
     if (runtime->ipv6_fallback) {
         if (rule.table == ASTERISKD_IPV6_FALLBACK_TABLE ||
             rule.priority == ASTERISKD_IPV6_FALLBACK_PRIORITY) {

@@ -7,12 +7,18 @@
 #include "asteriskd.h"
 
 /* netd RouteController table numbering and Fwmark layout. */
+#define ASTERISKD_NETD_DEFAULT_PRIORITY 31000U
 #define ASTERISKD_NETD_TABLE_OFFSET 1000U
 #define ASTERISKD_NETD_LOCAL_TABLE_OFFSET 1000000000U
 #define ASTERISKD_NETD_FWMARK_NET_ID UINT32_C(0x0000ffff)
 #define ASTERISKD_NETD_FWMARK_EXPLICIT UINT32_C(0x00010000)
 #define ASTERISKD_NETD_FWMARK_NETWORK_MASK UINT32_C(0x0001ffff)
 #define ASTERISKD_NETD_FWMARK_PERMISSION UINT32_C(0x000c0000)
+
+static inline uint32_t asteriskd_root_egress_groups(const struct asteriskd_config *config) {
+    return config->enable_ipv6 && !config->disable_system_ipv6
+        ? ASTERISKD_NETWORK_RULE_GROUPS : ASTERISKD_NETWORK_GROUP_IPV4_RULE;
+}
 
 // Allow one debounced retry, then wait for a real uplink change.
 #define ASTERISKD_IPV6_FAILURE_LIMIT 2U
@@ -34,6 +40,8 @@ enum netd_rule_kind {
 
 struct netd_rule {
     enum netd_rule_kind kind;
+    uint8_t family;
+    uint8_t protocol;
     uint32_t table;
     /* Priority identifies a rule but never determines whether its network is data. */
     uint32_t priority;

@@ -166,6 +166,7 @@ struct asteriskd_system_supervisor {
     // Keep pending cleanup across a resident supervisor's cycle reset.
     bool ipv6_scan_pending;
     bool ipv6_cleanup_required;
+    uint32_t root_egress_owned;
     bool stop_requested;
     bool automatic_stop_pending;
     bool manual_stop_pending;
@@ -438,6 +439,7 @@ int asteriskd_supervisor_collect_local_address_set(
     struct asteriskd_system_supervisor *system,
     int family,
     struct asteriskd_address_set *set);
+void asteriskd_supervisor_root_egress(struct asteriskd_system_supervisor *, uint32_t groups);
 void asteriskd_supervisor_ipv6_fallback_clear(struct asteriskd_system_supervisor *);
 bool asteriskd_supervisor_ipv6_sync_ready(const struct asteriskd_system_supervisor *);
 void asteriskd_supervisor_ipv6_fallback_sync(struct asteriskd_system_supervisor *);
