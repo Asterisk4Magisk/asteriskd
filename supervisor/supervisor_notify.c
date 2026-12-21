@@ -4,6 +4,8 @@
 #include "supervisor/supervisor.h"
 
 #if defined(__ANDROID__)
+#include <android/api-level.h>
+
 /* A `cmd` stuck early in boot must not hold the control socket, a lock or the signalfd. */
 static void notify_close_inherited_descriptors(void) {
     DIR *directory = opendir("/proc/self/fd");
@@ -39,7 +41,13 @@ static void notify_exec_broadcast(const char *component) {
         (void)dup2(null_fd, STDERR_FILENO);
     }
     notify_close_inherited_descriptors();
-    char *const argv[] = {"cmd", "activity", "broadcast", "-n", (char *)component, NULL};
+    /* Android 12+ needs a background-start grant to restore the notification service. */
+    char *argv[9] = {"cmd", "activity", "broadcast", "--receiver-foreground"};
+    size_t argc = 4U;
+    if (android_get_device_api_level() >= 31) argv[argc++] = "--allow-background-activity-starts";
+    argv[argc++] = "-n";
+    argv[argc++] = (char *)component;
+    argv[argc] = NULL;
     (void)execve("/system/bin/cmd", argv, environ);
     _exit(127);
 }
