@@ -180,6 +180,7 @@ static int helper_process_spec(
     const char *executable = NULL;
     if (config->helper.type == ASTERISKD_HELPER_HEV_SOCKS5_TUNNEL) {
         executable = config->helper.value.hev.executable_path;
+        spec->freeze_on_pause = config->service_control.enabled;
         spec->gid = 0U;
         spec->output_mode = ASTERISKD_PROCESS_OUTPUT_DISCARD;
     } else if (config->helper.type == ASTERISKD_HELPER_BPF2SOCKS) {

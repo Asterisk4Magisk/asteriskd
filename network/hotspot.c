@@ -4,7 +4,8 @@
 #include "asteriskd.h"
 
 bool asteriskd_hotspot_tc_enabled(const struct asteriskd_config *config) {
-    return config->hotspot_interface_count != 0U && config->mode != ASTERISKD_MODE_EBPF;
+    return config->hotspot_interface_count != 0U &&
+        (config->mode != ASTERISKD_MODE_EBPF || config->enable_fake_icmp);
 }
 
 bool asteriskd_hotspot_interface_selected(const struct asteriskd_config *config, const char *name) {

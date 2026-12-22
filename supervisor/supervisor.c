@@ -219,9 +219,12 @@ static int system_runtime_prepare(
     if (system->wifi_monitor_opened &&
         system_runtime_add_source(builder, asteriskd_wifi_monitor_fd(&system->wifi_monitor), POLLIN,
             ASTERISKD_POLL_WIFI, 0U, 1U) != 0) return -1;
-    if (system->keyguard_monitor &&
-        system_runtime_add_source(builder, asteriskd_keyguard_fd(system->keyguard_monitor), POLLIN,
-            ASTERISKD_POLL_KEYGUARD, 0U, 1U) != 0) return -1;
+    if ((system->keyguard_monitor || (system->power && !system->power_failed)) &&
+        system_runtime_add_source(builder, asteriskd_binder_fd(), POLLIN,
+            ASTERISKD_POLL_BINDER, 0U, 1U) != 0) return -1;
+    if (system->sleep.frozen && !system->sleep.wake &&
+        system_runtime_add_source(builder, system->sleep.epoll_fd, POLLIN,
+            ASTERISKD_POLL_SLEEP_WAKE, 0U, 1U) != 0) return -1;
     uint64_t wifi_deadline = 0U;
     if (system->wifi_monitor_opened &&
         asteriskd_wifi_monitor_next_deadline(&system->wifi_monitor, &wifi_deadline)) {
@@ -523,12 +526,15 @@ static int system_runtime_dispatch(void *opaque, const struct asteriskd_poll_sou
             asteriskd_supervisor_runtime_fatal(delta, ASTERISKD_COMPONENT_RUNTIME,
                 "service schedule dispatch failed");
         }
-    } else if (source->kind == ASTERISKD_POLL_KEYGUARD) {
-        if ((ready & (POLLERR | POLLHUP | POLLNVAL)) ||
-            asteriskd_keyguard_dispatch(system->keyguard_monitor) != 0) {
+    } else if (source->kind == ASTERISKD_POLL_SLEEP_WAKE) {
+        system->sleep.wake = true;
+        if (ready & (POLLERR | POLLHUP | POLLNVAL)) system->power_failed = true;
+    } else if (source->kind == ASTERISKD_POLL_BINDER) {
+        bool lost = (ready & (POLLERR | POLLHUP | POLLNVAL)) || asteriskd_binder_dispatch() != 0;
+        if (lost) system->power_failed = true;
+        if (system->keyguard_monitor && (lost || asteriskd_keyguard_dead(system->keyguard_monitor)))
             asteriskd_supervisor_runtime_fatal(delta, ASTERISKD_COMPONENT_RUNTIME,
                 "lock screen event source lost; restart service control to reconnect");
-        }
     } else if (source->kind == ASTERISKD_POLL_WIFI) {
         char error[128U];
         if (asteriskd_wifi_monitor_handle(&system->wifi_monitor, error, sizeof(error)) != 0) {
@@ -699,6 +705,7 @@ int asteriskd_supervisor_reconcile_owned_resources(
     struct asteriskd_system_supervisor *, char *, size_t);
 void asteriskd_supervisor_reconcile_error(char *, size_t, const char *);
 static int system_effect_stop_core(void *opaque);
+static int system_effect_remove_rules(void *opaque);
 
 static bool system_core_setup_done(void *opaque) {
     struct asteriskd_system_supervisor *system = opaque;
@@ -1089,20 +1096,80 @@ static int system_effect_verify(void *opaque) {
     return result;
 }
 
-bool asteriskd_supervisor_stop_done(void *opaque) {
+struct system_child_transition {
+    int pid;
+    bool pause;
+    bool confirmed;
+};
+
+// Only consume job-control notifications. The normal reaper owns exits,
+// including a child dying between signal delivery and confirmation.
+static bool system_child_transition_done(void *opaque) {
+    struct system_child_transition *transition = opaque;
+    siginfo_t info = {0};
+    int flags = WNOHANG | (transition->pause ? WSTOPPED : WCONTINUED);
+    int result;
+    do {
+        result = waitid(P_PID, (id_t)transition->pid, &info, flags);
+    } while (result != 0 && errno == EINTR);
+    if (result != 0) return true;
+    if (!info.si_pid) return false;
+    transition->confirmed = info.si_code == (transition->pause ? CLD_STOPPED : CLD_CONTINUED);
+    return true;
+}
+
+int asteriskd_supervisor_set_child_paused(struct asteriskd_system_supervisor *system,
+    const struct asteriskd_child_identity *identity, struct asteriskd_child_process *process,
+    bool pause, uint32_t timeout_ms) {
+    struct asteriskd_stop_backend *backend = &system->stop_backend;
+    if (backend->signal_group(backend->context, identity, pause ? SIGSTOP : SIGCONT) != 0)
+        return -1;
+    // Even a cancelled or timed-out freeze may have stopped the group.
+    process->resume_before_stop = pause;
+    // Start the confirmation budget after signal delivery, including on rollback.
+    int64_t now;
+    if (asteriskd_supervisor_runtime_clock(system, &now) != 0 || now > INT64_MAX - timeout_ms)
+        return -1;
+    struct asteriskd_deadline deadline = {
+        .armed = true, .monotonic_milliseconds = now + timeout_ms};
+    struct system_child_transition transition = {.pid = identity->pid, .pause = pause};
+    struct asteriskd_runtime_delta delta;
+    int pumped = asteriskd_runtime_pump_until(
+        system->runtime, &deadline, system_child_transition_done, &transition, &delta);
+    if (asteriskd_supervisor_accept_pump_delta(system, &delta) != 0 || pumped != 0 ||
+        !transition.confirmed)
+        return -1;
+    return 0;
+}
+
+static int system_effect_set_children_paused(void *opaque, bool pause) {
     struct asteriskd_system_supervisor *system = opaque;
-    int64_t now = 0;
-    if (asteriskd_supervisor_runtime_clock(system, &now) != 0) {
-        system->stop_result = ASTERISKD_STOP_FAILED;
-        return true;
+    const struct asteriskd_config *config = &system->loaded_config.config;
+    uint32_t timeout_ms = config->readiness_timeout_milliseconds;
+    if (!system->core_spec.freeze_on_pause || system->core_reaped) goto failed;
+    bool already_stopped = pause && asteriskd_supervisor_sleep_reset(system);
+    if (!already_stopped &&
+        asteriskd_supervisor_set_child_paused(
+            system, &system->core_identity, &system->core_process, pause, timeout_ms) != 0)
+        goto failed;
+    if (config->helper.type == ASTERISKD_HELPER_HEV_SOCKS5_TUNNEL) {
+        if (system->helper_reaped ||
+            asteriskd_supervisor_set_child_paused(
+                system, &system->helper_identity, &system->helper_process, pause, timeout_ms) != 0)
+            goto failed;
     }
-    system->stop_result = asteriskd_stop_coordinator_poll(
-        &system->stop_coordinator, &system->stop_backend, (uint64_t)now);
-    return system->stop_result != ASTERISKD_STOP_PENDING;
+    return 0;
+
+failed:
+    if (!asteriskd_runtime_lifecycle_stop_requested(system->runtime))
+        asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_RUNTIME,
+            pause ? "child freeze failed" : "child thaw failed");
+    return -1;
 }
 
 static int system_effect_stop_children(
     struct asteriskd_system_supervisor *system, bool include_core, bool include_helper) {
+    if (include_core) (void)asteriskd_supervisor_sleep_reset(system);
     const struct asteriskd_child_identity *core =
         include_core && system->core_spawned && !system->core_reaped ? &system->core_identity : NULL;
     const struct asteriskd_child_identity *helper = include_helper &&
@@ -1131,17 +1198,17 @@ static int system_effect_stop_children(
     int64_t now = 0;
     if (asteriskd_supervisor_runtime_clock(system, &now) != 0) return -1;
     asteriskd_stop_coordinator_init(&system->stop_coordinator);
-    system->stopping_children = true;
     system->stop_result = asteriskd_stop_coordinator_begin(
-        &system->stop_coordinator, core, helper,
-        &system->stop_backend, (uint64_t)now);
-    if (system->stop_result == ASTERISKD_STOP_PENDING &&
-        asteriskd_supervisor_pump_stop(system) != 0) {
-        system->stop_result = ASTERISKD_STOP_FAILED;
-    }
-    system->stopping_children = false;
-    bool killed = system->stop_coordinator.core.kill_sent ||
-        system->stop_coordinator.helper.kill_sent;
+        &system->stop_coordinator, core, helper, &system->stop_backend, (uint64_t)now);
+    // Queue TERM before continuing a frozen group so it can exit gracefully.
+    if (core && system->core_process.resume_before_stop && system->stop_coordinator.core.term_sent)
+        (void)system->stop_backend.signal_group(system->stop_backend.context, core, SIGCONT);
+    if (helper && system->helper_process.resume_before_stop &&
+        system->stop_coordinator.helper.term_sent)
+        (void)system->stop_backend.signal_group(system->stop_backend.context, helper, SIGCONT);
+    int result = asteriskd_supervisor_finish_stop(system, &system->stop_backend);
+    bool killed =
+        system->stop_coordinator.core.kill_sent || system->stop_coordinator.helper.kill_sent;
     if (system->stop_result != ASTERISKD_STOP_COMPLETE || killed) {
         const struct asteriskd_stop_role_state *core_state = &system->stop_coordinator.core;
         const struct asteriskd_stop_role_state *helper_state = &system->stop_coordinator.helper;
@@ -1183,12 +1250,6 @@ static int system_effect_stop_children(
         if (core != NULL) system->core_reaped = true;
         if (helper != NULL) system->helper_reaped = true;
     }
-    /* The coordinator consumes SIGCHLD while it waits. Reap retained children
-     * as soon as that wait ends, including on kernels without pidfd support. */
-    struct asteriskd_runtime_delta delta;
-    asteriskd_runtime_delta_init(&delta);
-    if (asteriskd_supervisor_runtime_reap_children(system, &delta) != 0 ||
-        asteriskd_supervisor_accept_pump_delta(system, &delta) != 0) return -1;
     if (include_helper) asteriskd_child_process_close(&system->helper_process);
     if (include_core) asteriskd_child_process_close(&system->core_process);
     /* A child reaped after SIGKILL leaves only supervisor-owned state, which
@@ -1198,7 +1259,7 @@ static int system_effect_stop_children(
      * stays a cleanup failure. */
     bool residue = system->stop_coordinator.core.kill_sent &&
         asteriskd_mode_core_managed(system->loaded_config.config.mode);
-    return system->stop_result == ASTERISKD_STOP_COMPLETE && !residue ? 0 : -1;
+    return residue ? -1 : result;
 }
 
 static int system_effect_stop_helper(void *opaque) {
@@ -1244,7 +1305,12 @@ static int system_effect_quiesce(void *opaque) {
     }
     if (asteriskd_supervisor_dns_withdraw(system) != 0) return -1;
     if (asteriskd_mode_core_managed(system->loaded_config.config.mode)) {
-        return system_effect_stop_core(opaque);
+        int result = system_effect_stop_core(opaque);
+        // Failed quiescence skips the normal rules stage. Once the core is gone,
+        // withdraw our Echo rules without masking its unclean exit.
+        if (result != 0 && system->core_reaped && system->rules_initialized)
+            (void)system_effect_remove_rules(opaque);
+        return result;
     }
     if (!system->rules_initialized) return 0;
     bool cleanup_required = false;
@@ -1299,7 +1365,8 @@ failed:
 static int system_effect_remove_rules(void *opaque) {
     struct asteriskd_system_supervisor *system = opaque;
     system->cleanup_in_progress = true;
-    if (asteriskd_mode_core_managed(system->loaded_config.config.mode)) return 0;
+    if (asteriskd_mode_core_managed(system->loaded_config.config.mode) &&
+        !system->loaded_config.config.enable_fake_icmp) return 0;
     if (!system->rules_initialized) return -1;
     // Probes read one snapshot and every removal is committed in one batch. The
     // journal is restored if the commit fails, so a later cleanup retries it.
@@ -1365,6 +1432,20 @@ static int system_effect_restore_best_effort(void *opaque) {
         &system->volatile_effects, &backend, error, sizeof(error));
 }
 
+static int system_deep_sleep_update(void *opaque, struct asteriskd_deadline *timeout) {
+    struct asteriskd_system_supervisor *system = opaque;
+    int result = asteriskd_supervisor_sleep_update(system, timeout);
+    // A synchronous power transaction may dispatch a nested keyguard callback.
+    struct asteriskd_runtime_delta delta;
+    asteriskd_runtime_delta_init(&delta);
+    system_service_take_actions(system, &delta);
+    if (asteriskd_keyguard_dead(system->keyguard_monitor))
+        asteriskd_supervisor_runtime_fatal(&delta, ASTERISKD_COMPONENT_RUNTIME,
+            "lock screen event source lost; restart service control to reconnect");
+    if (asteriskd_supervisor_accept_pump_delta(system, &delta)) return -1;
+    return result;
+}
+
 static struct asteriskd_runtime_effect_backend system_runtime_effects(
     struct asteriskd_system_supervisor *system) {
     const struct asteriskd_runtime_effect_backend effects = {
@@ -1383,6 +1464,8 @@ static struct asteriskd_runtime_effect_backend system_runtime_effects(
         .network_immediate = system_effect_network_immediate,
         .reconcile = system_effect_reconcile,
         .quiesce_traffic = system_effect_quiesce,
+        .deep_sleep_update = system->power ? system_deep_sleep_update : NULL,
+        .set_children_paused = system_effect_set_children_paused,
         .remove_rules = system_effect_remove_rules,
         .close_network = system_effect_close_network,
         .stop_matcher = system_effect_stop_matcher,
@@ -1439,6 +1522,7 @@ static void system_child_process_defaults(struct asteriskd_child_process *proces
 }
 
 static void system_runtime_cleanup_cycle(struct asteriskd_system_supervisor *system) {
+    (void)asteriskd_supervisor_sleep_reset(system);
     asteriskd_dns_close(&system->dns);
     asteriskd_supervisor_rule_batch_destroy(&system->rule_commands);
     asteriskd_supervisor_rule_snapshot_destroy(&system->rule_snapshot);
@@ -1516,6 +1600,8 @@ static void system_runtime_cleanup(struct asteriskd_system_supervisor *system) {
     }
     system->service_timer_fd = -1;
     system->service_timer_fd_owned = false;
+    asteriskd_power_close(system->power);
+    system->power = NULL;
     asteriskd_keyguard_close(system->keyguard_monitor);
     system->keyguard_monitor = NULL;
     if (system->wifi_monitor_opened) asteriskd_wifi_monitor_close(&system->wifi_monitor);
@@ -1760,6 +1846,10 @@ static int system_runtime_run(const char *config_path, bool initial_start, bool 
     asteriskd_supervisor_ipv6_fallback_clear(&system);
     asteriskd_supervisor_root_egress(&system, ASTERISKD_NETWORK_RULE_GROUPS);
     asteriskd_control_server_enable_accepting(system.control, true);
+    if (system.loaded_config.config.deep_sleep) {
+        system.power = asteriskd_power_open();
+        if (!system.power) asteriskd_supervisor_sleep_disable(&system);
+    }
     struct asteriskd_runtime_effect_backend effects = system_runtime_effects(&system);
     int status = 0;
     bool should_start = start_now;

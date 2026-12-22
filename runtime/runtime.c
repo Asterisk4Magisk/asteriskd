@@ -91,7 +91,8 @@ static unsigned runtime_dispatch_priority(enum asteriskd_poll_source_kind kind) 
         case ASTERISKD_POLL_TC_NETLINK:
         case ASTERISKD_POLL_SERVICE_TIMER:
         case ASTERISKD_POLL_WIFI:
-        case ASTERISKD_POLL_KEYGUARD: return 4U;
+        case ASTERISKD_POLL_BINDER:
+        case ASTERISKD_POLL_SLEEP_WAKE: return 4U;
         default: return UINT_MAX;
     }
 }
@@ -206,7 +207,7 @@ static bool runtime_effects_valid(const struct asteriskd_runtime_effect_backend 
         effects->start_core == NULL || effects->wait_core == NULL ||
         effects->open_network == NULL || effects->apply_rules == NULL || effects->verify == NULL ||
         effects->network_immediate == NULL || effects->reconcile == NULL ||
-        effects->quiesce_traffic == NULL ||
+        effects->set_children_paused == NULL || effects->quiesce_traffic == NULL ||
         effects->remove_rules == NULL || effects->close_network == NULL ||
         effects->stop_core == NULL || effects->restore_best_effort == NULL ||
         effects->release == NULL) return false;
@@ -360,6 +361,11 @@ bool asteriskd_runtime_lifecycle_stop_requested(void *opaque) {
         &runtime->lifecycle.stop_was_requested, memory_order_acquire);
 }
 
+static int runtime_lifecycle_set_children_paused(void *opaque, bool paused) {
+    struct asteriskd_runtime *runtime = opaque;
+    return runtime->effects->set_children_paused(runtime->effects->context, paused);
+}
+
 static int runtime_lifecycle_quiesce(void *opaque) {
     struct asteriskd_runtime *runtime = opaque;
     return runtime->effects->quiesce_traffic(runtime->effects->context);
@@ -428,6 +434,7 @@ static const struct asteriskd_lifecycle_backend runtime_lifecycle_backend = {
     .apply_rules = runtime_lifecycle_apply_rules,
     .verify = runtime_lifecycle_verify,
     .stop_requested = asteriskd_runtime_lifecycle_stop_requested,
+    .set_children_paused = runtime_lifecycle_set_children_paused,
     .quiesce_traffic = runtime_lifecycle_quiesce,
     .remove_rules = runtime_lifecycle_remove_rules,
     .close_network = runtime_lifecycle_close_network,
@@ -752,8 +759,16 @@ int asteriskd_runtime_supervise(struct asteriskd_runtime *runtime,
             continue;
         }
         if (processed) continue;
+        struct asteriskd_deadline sleep_deadline = {0};
+        int sleep_result = 0;
+        if (runtime->state->phase == ASTERISKD_PHASE_RUNNING && effects->deep_sleep_update) {
+            sleep_result = effects->deep_sleep_update(effects->context, &sleep_deadline);
+            // Stop confirmation can pump the reactor and queue control actions.
+            if (asteriskd_runtime_lifecycle_stop_requested(runtime) ||
+                (!sleep_result && runtime->pending_delta.flags)) continue;
+        }
         struct asteriskd_runtime_delta delta;
-        if (asteriskd_runtime_pump_once(runtime, NULL, &delta) != 0 ||
+        if (sleep_result || asteriskd_runtime_pump_once(runtime, &sleep_deadline, &delta) != 0 ||
             runtime_process_delta(runtime, &delta) != 0) {
             asteriskd_runtime_delta_init(&delta);
             delta.flags = ASTERISKD_DELTA_FATAL;

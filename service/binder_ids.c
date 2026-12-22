@@ -3,8 +3,8 @@
 
 // Resolve private Binder transaction constants from this system's DEX, once at
 // registration. Never guess transaction numbers: a wrong number can call a
-// different WindowManager method. Unsupported/stripped images fail closed.
-#include "service/keyguard.h"
+// different system method. Unsupported/stripped images fail closed.
+#include "service/binder.h"
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -65,7 +65,8 @@ static const char *dex_string(struct byte_view *view, uint32_t index) {
     return (const char *)view->data + position;
 }
 
-static int keyguard_ids_from_dex(const void *data, size_t size, int ids[3]) {
+static int binder_ids_from_dex(
+    const void *data, size_t size, struct asteriskd_binder_method *methods, size_t length) {
     struct byte_view view = {data, size, false};
     if (size < 112 || memcmp(data, "dex\n", 4) || view_u32(&view, 40) != 0x12345678) return -1;
     uint32_t count = view_u32(&view, 96), offset = view_u32(&view, 100);
@@ -76,7 +77,10 @@ static int keyguard_ids_from_dex(const void *data, size_t size, int ids[3]) {
         if (type >= view_u32(&view, 64)) return -1;
         const char *name =
             dex_string(&view, view_u32(&view, (size_t)view_u32(&view, 68) + (size_t)type * 4));
-        if (strcmp(name, "Landroid/view/IWindowManager$Stub;")) continue;
+        const char *stub = name;
+        size_t first = 0;
+        while (first < length && strcmp(stub, methods[first].stub)) ++first;
+        if (first == length) continue;
         size_t class_data = view_u32(&view, class_def + 24),
                static_values = view_u32(&view, class_def + 28);
         if (!class_data || !static_values) return -1;
@@ -85,11 +89,6 @@ static int keyguard_ids_from_dex(const void *data, size_t size, int ids[3]) {
         uint32_t values = view_uleb128(&view, &static_values);
         if (fields > 4096 || values > fields) return -1;
         uint32_t field = 0;
-        unsigned found = 0;
-        static const char *const wanted[] = {"TRANSACTION_isKeyguardLocked",
-            "TRANSACTION_addKeyguardLockedStateListener",
-            "TRANSACTION_removeKeyguardLockedStateListener"};
-        int resolved[3] = {0};
         for (uint32_t n = 0; n < values && !view.bad; ++n) {
             uint32_t delta = view_uleb128(&view, &class_data);
             if (UINT32_MAX - field < delta) return -1;
@@ -108,25 +107,27 @@ static int keyguard_ids_from_dex(const void *data, size_t size, int ids[3]) {
                 if (width <= 4) value = view_uint(&view, static_values, width);
                 static_values += width;
             }
-            for (unsigned k = 0; k < 3; ++k) {
-                if (strcmp(name, wanted[k])) continue;
-                if (kind != 4 || width > 4 || value == 0 || value > 0xffffff || (found & (1U << k)))
+            for (size_t k = first; k < length; ++k) {
+                if (strcmp(stub, methods[k].stub) || strcmp(name, methods[k].name)) continue;
+                if (kind != 4 || width > 4 || value == 0 || value > 0xffffff || methods[k].id)
                     return -1;
-                resolved[k] = (int)value;
-                found |= 1U << k;
+                methods[k].id = (int)value;
             }
         }
-        if (view.bad || found != 7 || resolved[0] == resolved[1] || resolved[1] == resolved[2] ||
-            resolved[0] == resolved[2])
-            return -1;
-        memcpy(ids, resolved, sizeof(resolved));
-        return 0;
+        if (view.bad) return -1;
     }
-    return -1;
+    if (view.bad) return -1;
+    for (size_t k = 0; k < length; ++k) {
+        if (!methods[k].id) return 1; // Another classes*.dex may hold the remaining stubs.
+        for (size_t j = 0; j < k; ++j)
+            if (!strcmp(methods[k].stub, methods[j].stub) && methods[k].id == methods[j].id)
+                return -1;
+    }
+    return 0;
 }
 
 #ifdef __ANDROID__
-int asteriskd_keyguard_resolve_ids(int ids[3]) {
+int asteriskd_binder_resolve(struct asteriskd_binder_method *methods, size_t length) {
     int fd = open("/system/framework/framework.jar", O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
     struct stat status;
@@ -164,8 +165,9 @@ int asteriskd_keyguard_resolve_ids(int ids[3]) {
         size_t content =
             local + 30 + view_uint(&view, local + 26, 2) + view_uint(&view, local + 28, 2);
         if (!view_has(&view, content, packed)) break;
+        result = -1;
         if (method == 0 && packed == unpacked) {
-            result = keyguard_ids_from_dex(view.data + content, unpacked, ids);
+            result = binder_ids_from_dex(view.data + content, unpacked, methods, length);
         } else if (method == 8) {
             unsigned char *decoded = malloc(unpacked);
             if (!decoded) break;
@@ -176,20 +178,21 @@ int asteriskd_keyguard_resolve_ids(int ids[3]) {
             stream.avail_out = (uInt)unpacked;
             if (inflateInit2(&stream, -MAX_WBITS) == Z_OK) {
                 if (inflate(&stream, Z_FINISH) == Z_STREAM_END && stream.total_out == unpacked)
-                    result = keyguard_ids_from_dex(decoded, unpacked, ids);
+                    result = binder_ids_from_dex(decoded, unpacked, methods, length);
                 inflateEnd(&stream);
             }
             free(decoded);
         }
-        if (result == 0) break;
+        if (result <= 0) break;
     }
 done:
     munmap(mapped, size);
     return view.bad ? -1 : result;
 }
 #else
-int asteriskd_keyguard_resolve_ids(int ids[3]) {
-    (void)ids;
+int asteriskd_binder_resolve(struct asteriskd_binder_method *methods, size_t length) {
+    (void)methods;
+    (void)length;
     return -1;
 }
 #endif

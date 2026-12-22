@@ -26,7 +26,7 @@ with the source root on the include path (`-I<root>`).
 | `resources/` | Owned-resource catalog, stateless reconciliation, the in-memory effect journal, BPF map/pin/matcher/bpf2socks verification |
 | `rules/` | Rule plans for TPROXY, TUN, local bypass and runtime slots, rule batches, TC install plans and netlink, TUN compatibility |
 | `network/` | Network reconciliation, hotspot interface selection, the AEN1 DNS companion client |
-| `service/` | Service control: Wi-Fi rules, schedules (cron) and the lock screen (keyguard) listener |
+| `service/` | Service control, framework Binder listeners and power state queries |
 | `supervisor/` | Linux supervisor: reactor backend, children, cleanup (`supervisor.c`); root actions and `iptables-restore --noflush` batches (`supervisor_action.c`); rtnetlink rules/routes and the tethering offload probe (`supervisor_rtnl.c`); UID-scoped IPv6 fallback (`supervisor_ipv6.c`); iptables rendering and snapshots (`supervisor_xtables.c`); TC (`supervisor_tc.c`); routes, BPF pins and sysctl (`supervisor_rules.c`); matcher/helper start, network open and hotspot offload (`supervisor_network.c`); owned-resource reconciliation (`supervisor_reconcile.c`); DNS enhancement transitions (`supervisor_dns.c`) |
 | `shared/` | Contracts kept byte-identical with bpf2socks |
 
@@ -64,11 +64,17 @@ boot baseline is not evaluated. `start` still ignores the Wi-Fi state at launch.
 event or disconnect. CLI usage errors write only to stderr and exit 64.
 
 Automatic Wi-Fi, schedule, and lock screen actions in TPROXY, TUN2SOCKS and BPF2SOCKS
-keep the core alive after the first start. A stop action publishes `paused`
-after removing traffic rules and suspending network reconciliation. TUN2SOCKS
-also keeps its tunnel helper and interface; BPF2SOCKS stops its helper after
-detaching owned TC traffic entry, and starts a new helper on resume. Matcher
-state is retained. Resume publishes `running` after traffic verification.
+keep the core alive after the first start. An automatic stop withdraws DNS,
+removes traffic rules and suspends network reconciliation before freezing the
+core process group with `SIGSTOP`. TUN2SOCKS also freezes its HEV helper and
+keeps the tunnel interface. BPF2SOCKS stops its helper after detaching owned
+TC traffic entry and starts a new helper on resume. Matcher state is retained.
+The supervisor waits for the kernel to confirm each stop before publishing
+`paused`. Resume confirms `SIGCONT` and repeats the child readiness checks
+before restoring traffic. It publishes `running` after traffic verification.
+Children eligible for freezing use `SIGKILL` on parent death so a supervisor
+crash cannot strand them stopped. Normal cleanup queues `SIGTERM` and then
+continues frozen groups to let them exit.
 The `paused` event is not a terminal watch event, and snapshots retain the
 live core PID while reporting inactive rules and network readiness.
 Explicit `stop` and `shutdown` always perform full cleanup, including from
@@ -122,7 +128,7 @@ The first callback after priming is eligible for an action; later callbacks that
 repeat the last callback value do not trigger actions. This follows Keyguard
 showing/dismissed state, not display power or credential-storage unlock.
 
-The native supervisor loads `libbinder_ndk` only when this control is enabled,
+The native supervisor loads `libbinder_ndk` on demand,
 registers a WindowManager listener, and adds the Binder fd to its existing
 blocking reactor. There is no Java helper, timer-based state polling, or extra
 listener thread. Transaction constants are resolved once from the device's
@@ -138,13 +144,43 @@ Android builds link `libdl` and `libz`; `libbinder_ndk` is loaded dynamically so
 older Android devices retain their existing runtime support. The application
 hides this control and publishes it disabled below API 33.
 
+## Experimental deep sleep
+
+The optional top-level boolean `deepSleep` defaults to false. It applies to
+all supported ROOT modes on Android 13+. It does not enable
+service control or keep a stopped supervisor resident. The existing Binder
+reactor coalesces network-policy hints and queries `isDeviceIdleMode()`.
+The hints are indirect and some devices may miss transitions.
+
+After five seconds of confirmed idle, the supervisor checks for recent TCP
+activity and pending input. If busy, it retries at most twice at five-second
+intervals. Only the core is suspended. The service stays running with its
+traffic rules and forwarding helpers. The supervisor watches the core's IPv4
+and IPv6 sockets via `pidfd_getfd` and epoll without consuming data. In
+core-managed TUN mode it also watches the named TUN queues and the core's
+existing netfilter sockets for auto-redirect.
+
+Incoming traffic, a maintenance window or idle exit resumes the core.
+While suspended, a non-waking 15-minute watchdog rechecks deep idle to
+catch missed transitions. If still idle, it rearms without resuming the
+core. Traffic takes priority over a simultaneous watchdog expiry. A failed
+power query or watchdog setup resumes the core and disables deep sleep
+for this supervisor. No log monitoring is used.
+
+A service-control pause takes ownership of the stopped core and drops the
+traffic watches. Only service control can resume a paused service.
+For core-managed TUN and eBPF, a service-control stop still shuts down the
+core so it can withdraw its own network state. Explicit
+stop and shutdown follow the normal teardown path. Probes and rule updates
+may run together after resume. Messages may be delayed.
+
 ## Configuration v7
 
 The configuration is strict UTF-8 JSON (`schemaVersion: 7`) with a maximum size
 of 8 MiB. Every object is closed: unknown, duplicate, or missing keys are
 invalid, including keys whose value is nullable. The top-level object also
-accepts one optional trailing `statsApi` member, so configurations published
-before it existed remain valid. Other schema versions are rejected. Validation completes before the logger, state, socket, child, or
+accepts optional `statsApi` and `deepSleep` members. Older configurations
+remain valid. Other schema versions are rejected. Validation completes before the logger, state, socket, child, or
 external network effects are created.
 
 Top-level sections are:
@@ -159,6 +195,7 @@ Top-level sections are:
   `wlan+`;
 - nullable `helper` (`hev-socks5-tunnel` or `bpf2socks`);
 - nullable `matcher`, containing only its executable path.
+- optional `deepSleep` for experimental core suspension during Deep Doze.
 - optional `statsApi`, a loopback statistics guard for the NG owner:
   `{"port": <1-65535>, "uid": <nonzero>}`. `uid` must occur in
   `network.appPolicy.bypassUids`. It creates the IPv4 filter chain
@@ -198,18 +235,21 @@ and residue cleanup remain the core's responsibility.
 `tun` is also core-managed: sing-box/Mihomo owns routing, firewall policy,
 UID selection, DNS and shared-interface traffic. asteriskd waits for the named
 TUN interface, supervises the core and stops it before cleanup; daemon rule
-state remains inactive. The daemon network contract accepts only IPv6 intent
-and shared-interface selectors used for Android tethering offload preparation.
+state remains inactive. The daemon network contract accepts IPv6 intent,
+optional Echo interception and shared-interface selectors for tethering.
 Matcher, local/fake DNS, ignored/virtual interfaces, private CIDRs and UID/direct
 policy must be empty. `tun2socks` retains the daemon-owned TUN rules.
 
-Only `tproxy`, `tun2socks` and `bpf2socks` support `network.enableFakeIcmp`.
+All supported ROOT modes accept `network.enableFakeIcmp`. In core-managed
+modes only the Echo rules and their IPv6 route belong to the daemon.
+They do not change the proxy rule status reported to the application.
 When enabled, asteriskd answers Echo Requests from all UIDs and selected
 hotspot interfaces locally. It drops IPv6 Echo Requests if `enableIpv6` is
 false. By default, only the IPv4 FakeIP redirect applies if configured.
 
-These modes and `tun` attempt to remove Android IPv6 tethering offload on
-selected hotspot interfaces regardless of this setting. Remaining offload
+The daemon attempts to remove Android IPv6 tethering offload on selected
+hotspot interfaces. In standalone `ebpf` mode it does so only for Echo
+interception, leaving the core's own TC filters intact. Remaining offload
 may bypass both local replies and IPv6 drops.
 
 The matcher is an independent required overlay for `tproxy` or `tun2socks`. For both the matcher and bpf2socks, optional SELinux policy setup

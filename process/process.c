@@ -28,6 +28,9 @@
 #include <unistd.h>
 #elif defined(_WIN32)
 #include <io.h>
+#ifndef SIGKILL
+#define SIGKILL 9
+#endif
 #endif
 
 static bool process_env_key_equals(const char *entry, size_t key_length, const char *key) {
@@ -312,7 +315,9 @@ static int child_setup_run(
     if (backend->clear_supplementary_groups(backend->context) != 0) goto failed;
     if (backend->set_gid(backend->context, spec->gid) != 0) goto failed;
     if (backend->set_uid(backend->context, spec->uid) != 0) goto failed;
-    if (backend->set_parent_death_signal(backend->context, SIGTERM) != 0) goto failed;
+    // A stopped child cannot handle SIGTERM if its supervisor dies before SIGCONT.
+    int parent_death_signal = spec->freeze_on_pause ? SIGKILL : SIGTERM;
+    if (backend->set_parent_death_signal(backend->context, parent_death_signal) != 0) goto failed;
     int observed_parent_pid = -1;
     if (backend->get_parent_pid(backend->context, &observed_parent_pid) != 0 ||
         observed_parent_pid != captured_parent_pid) goto failed;
@@ -792,7 +797,7 @@ static void stop_role_kill(
     if (!role->present || !role->cleanup_required || role->kill_sent) return;
     bool valid = false;
     if (backend->identity_valid(backend->context, &role->identity, &valid) != 0 || !valid ||
-        backend->signal_group(backend->context, &role->identity, 9) != 0) {
+        backend->signal_group(backend->context, &role->identity, SIGKILL) != 0) {
         role->signal_failed = true;
         return;
     }

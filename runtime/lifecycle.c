@@ -163,7 +163,7 @@ int asteriskd_lifecycle_stop(struct asteriskd_lifecycle *lifecycle) {
 /* Keep the owned core, matcher and (for TUN2SOCKS) tunnel alive between
  * automatic service-control triggers. Cleanup obligations stay attached to
  * this lifecycle so an explicit stop or a failure still tears everything down. */
-int asteriskd_lifecycle_pause(struct asteriskd_lifecycle *lifecycle, bool pause_helper) {
+int asteriskd_lifecycle_pause(struct asteriskd_lifecycle *lifecycle, bool stop_helper) {
     if (lifecycle == NULL || lifecycle->backend == NULL || lifecycle->starting ||
         lifecycle->stopped || lifecycle->options.core_managed_traffic) return ASTERISKD_CONFIG_INVALID;
     const struct asteriskd_lifecycle_backend *backend = lifecycle->backend;
@@ -176,11 +176,12 @@ int asteriskd_lifecycle_pause(struct asteriskd_lifecycle *lifecycle, bool pause_
     if (lifecycle->rules.cleanup_required) return ASTERISKD_LIFECYCLE_STOP_FAILED;
     try_inverse(lifecycle, &lifecycle->network, backend->close_network);
     if (lifecycle->network.cleanup_required) return ASTERISKD_LIFECYCLE_STOP_FAILED;
-    if (pause_helper) {
+    if (stop_helper) {
         try_inverse(lifecycle, &lifecycle->helper, backend->stop_helper);
         if (lifecycle->helper.cleanup_required) return ASTERISKD_LIFECYCLE_STOP_FAILED;
     }
-    return 0;
+    if (stop_requested(lifecycle)) return ASTERISKD_LIFECYCLE_STOP_REQUESTED;
+    return backend->set_children_paused(context, true);
 }
 
 int asteriskd_lifecycle_resume(struct asteriskd_lifecycle *lifecycle) {
@@ -188,9 +189,12 @@ int asteriskd_lifecycle_resume(struct asteriskd_lifecycle *lifecycle) {
         lifecycle->stopped || !lifecycle->core.succeeded || lifecycle->rules.cleanup_required ||
         lifecycle->options.core_managed_traffic) return ASTERISKD_CONFIG_INVALID;
     const struct asteriskd_lifecycle_backend *backend = lifecycle->backend;
-    int result = 0;
-    if (lifecycle->options.has_helper && !lifecycle->helper.cleanup_required) {
-        result = call_effect(lifecycle, &lifecycle->helper, "start_helper", backend->start_helper);
+    if (stop_requested(lifecycle)) return ASTERISKD_LIFECYCLE_STOP_REQUESTED;
+    int result = backend->set_children_paused(lifecycle->backend_context, false);
+    if (result == 0) result = call_observer(lifecycle, "wait_core", backend->wait_core);
+    if (result == 0 && lifecycle->options.has_helper) {
+        if (!lifecycle->helper.cleanup_required)
+            result = call_effect(lifecycle, &lifecycle->helper, "start_helper", backend->start_helper);
         if (result == 0) result = call_observer(lifecycle, "wait_helper", backend->wait_helper);
     }
     if (result == 0) result = call_effect(lifecycle, &lifecycle->network, "open_network", backend->open_network);
@@ -206,7 +210,7 @@ static bool backend_is_complete(
     const struct asteriskd_lifecycle_backend *backend,
     const struct asteriskd_lifecycle_options *options) {
     if (backend->acquire == NULL || backend->start_core == NULL ||
-        backend->wait_core == NULL ||
+        backend->wait_core == NULL || backend->set_children_paused == NULL ||
         backend->open_network == NULL || backend->apply_rules == NULL || backend->verify == NULL ||
         backend->quiesce_traffic == NULL || backend->remove_rules == NULL ||
         backend->close_network == NULL || backend->stop_core == NULL ||

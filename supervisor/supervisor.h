@@ -8,6 +8,8 @@
 #include "asteriskd.h"
 #include "core/compat.h"
 #include "service/keyguard.h"
+#include "service/binder.h"
+#include "service/power.h"
 #include "shared/bpf_cgroup_owned.h"
 
 #include <errno.h>
@@ -133,6 +135,13 @@ struct system_rule_snapshot {
     bool removal_ready;
 };
 
+struct system_deep_sleep {
+    bool initialized, idle, frozen, wake;
+    unsigned retries;
+    int epoll_fd, timer_fd;
+    int64_t query_at, freeze_at;
+};
+
 struct asteriskd_system_supervisor {
     struct asteriskd_loaded_config loaded_config;
     struct asteriskd_logger logger;
@@ -148,6 +157,8 @@ struct asteriskd_system_supervisor {
     struct asteriskd_wifi_monitor wifi_monitor;
     bool wifi_monitor_opened;
     struct asteriskd_keyguard_monitor *keyguard_monitor;
+    struct asteriskd_power_monitor *power;
+    bool power_failed;
     struct asteriskd_service_control_runtime service_control;
     bool service_running;
     bool shutdown_requested;
@@ -168,6 +179,7 @@ struct asteriskd_system_supervisor {
     bool ipv6_cleanup_required;
     uint32_t root_egress_owned;
     bool stop_requested;
+    struct system_deep_sleep sleep;
     bool automatic_stop_pending;
     bool manual_stop_pending;
     bool stopping_children;
@@ -276,7 +288,15 @@ int asteriskd_supervisor_tun_compatibility_prepare(struct asteriskd_system_super
 int asteriskd_supervisor_tun_compatibility_cleanup(struct asteriskd_system_supervisor *system);
 int asteriskd_supervisor_start_helper_process(
     struct asteriskd_system_supervisor *system, struct asteriskd_child_identity *identity);
-bool asteriskd_supervisor_stop_done(void *opaque);
+int asteriskd_supervisor_set_child_paused(struct asteriskd_system_supervisor *,
+    const struct asteriskd_child_identity *, struct asteriskd_child_process *,
+    bool pause, uint32_t timeout_ms);
+
+/* supervisor/deep_sleep.c */
+void asteriskd_supervisor_sleep_disable(struct asteriskd_system_supervisor *);
+int asteriskd_supervisor_sleep_update(
+    struct asteriskd_system_supervisor *, struct asteriskd_deadline *);
+bool asteriskd_supervisor_sleep_reset(struct asteriskd_system_supervisor *);
 
 /* supervisor/supervisor_action.c */
 bool asteriskd_supervisor_action_should_cancel(
@@ -286,7 +306,8 @@ int asteriskd_supervisor_pump_condition(struct asteriskd_system_supervisor *syst
 int asteriskd_supervisor_pump_condition_periodic(struct asteriskd_system_supervisor *system,
     const struct asteriskd_deadline *deadline, uint32_t interval,
     asteriskd_runtime_predicate predicate);
-int asteriskd_supervisor_pump_stop(struct asteriskd_system_supervisor *system);
+int asteriskd_supervisor_finish_stop(
+    struct asteriskd_system_supervisor *system, const struct asteriskd_stop_backend *backend);
 void asteriskd_supervisor_log_failure(struct asteriskd_system_supervisor *system,
     enum asteriskd_component component, const char *message);
 void asteriskd_supervisor_action_stderr_summary(

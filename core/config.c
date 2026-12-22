@@ -1065,10 +1065,11 @@ static int validate_cross_fields(struct asteriskd_config *config) {
         if (helper_ipv6 != hev->has_ipv6_address || (helper_ipv6 && hev->mtu < 1280U)) return -1;
     }
     if (asteriskd_mode_core_managed(config->mode) &&
-        (config->enable_fake_icmp || config->enable_local_dns || config->enable_fake_dns ||
+        (config->enable_local_dns || config->enable_fake_dns ||
             config->has_fake_dns_ipv4_pool || config->ignored_interface_count != 0U ||
             config->virtual_interface_count != 0U ||
-            (config->mode == ASTERISKD_MODE_EBPF && config->hotspot_interface_count != 0U) ||
+            (config->mode == ASTERISKD_MODE_EBPF && !config->enable_fake_icmp &&
+                config->hotspot_interface_count != 0U) ||
             config->proxy_private_cidr_count != 0U || config->bypass_private_cidr_count != 0U ||
             config->app_policy_mode != ASTERISKD_APP_POLICY_GLOBAL || config->uid_count != 0U ||
             config->bypass_uid_count != 0U || config->has_direct_cidr_paths ||
@@ -1170,12 +1171,12 @@ static int config_parse(
     static const char *const root_names[] = {
         "schemaVersion", "owner", "coreType", "coreExecutablePath", "coreConfigPath", "statePath",
         "logPath", "mode", "core", "network", "modeOptions", "matcher", "helper", "serviceControl", "dnsEnhancement",
-        "runtimeEventReceiver", "statsApi",
+        "runtimeEventReceiver", "statsApi", "deepSleep",
     };
     static const char *const owners[] = {"asteriskng", "asteriskbox", "asteriskmeta"};
     static const char *const cores[] = {"xray", "sing-box", "mihomo"};
     static const char *const modes[] = {"tproxy", "tun", "tun2socks", "bpf2socks", "ebpf"};
-    size_t values[17];
+    size_t values[18];
     size_t schema_token = TOKEN_NONE;
     uint32_t schema = 0U;
     int owner = 0, core = 0, mode = 0;
@@ -1183,7 +1184,7 @@ static int config_parse(
         find_field(&document, 0U, "schemaVersion", &schema_token) != 0 ||
         parse_u32(&document, schema_token, &schema) != 0 ||
         schema != ASTERISKD_CONFIG_VERSION ||
-        object_fields_optional(&document, 0U, root_names, 17U, 16U, values) != 0 ||
+        object_fields_optional(&document, 0U, root_names, 18U, 16U, values) != 0 ||
         copy_string(&document, values[3], config->core_executable_path, sizeof(config->core_executable_path)) != 0 || !path_is_normal(config->core_executable_path) ||
         copy_string(&document, values[4], config->core_config_path, sizeof(config->core_config_path)) != 0 || !path_is_normal(config->core_config_path) ||
         copy_string(&document, values[5], config->state_path, sizeof(config->state_path)) != 0 || !path_is_normal(config->state_path) ||
@@ -1205,6 +1206,9 @@ static int config_parse(
     if (result == 0) result = parse_dns_enhancement(&document, values[14], config);
     if (result == 0) result = parse_runtime_event_receiver(&document, values[15], config);
     if (result == 0) result = parse_stats_api(&document, values[16], config);
+    if (result == 0 && values[17] != TOKEN_NONE) {
+        result = parse_bool(&document, values[17], &config->deep_sleep);
+    }
     if (result == ASTERISKD_CONFIG_NO_MEMORY) goto no_memory;
     if (result != 0 || validate_cross_fields(config) != 0) goto invalid;
     if (!supported(config)) {

@@ -145,6 +145,7 @@ int asteriskd_rule_transaction_plan_build(const struct asteriskd_config *config,
     struct asteriskd_rule_transaction_plan *plan) {
     if (plan != NULL) memset(plan, 0, sizeof(*plan));
     if (config == NULL || plan == NULL) return ASTERISKD_CONFIG_INVALID;
+    int result = 0;
     if (asteriskd_mode_core_managed(config->mode)) {
         bool supported_core =
             config->owner == ASTERISKD_OWNER_BOX && config->core_type == ASTERISKD_CORE_SING_BOX;
@@ -155,11 +156,12 @@ int asteriskd_rule_transaction_plan_build(const struct asteriskd_config *config,
         if (!supported_core) {
             return ASTERISKD_CONFIG_UNSUPPORTED_COMBINATION;
         }
-        plan->no_op = true;
-        return 0;
-    }
-    int result = 0;
-    if (config->mode == ASTERISKD_MODE_TPROXY) {
+        if (!config->enable_fake_icmp) {
+            plan->no_op = true;
+            return 0;
+        }
+        // The core owns routing. Only the independent Echo overlay is ours.
+    } else if (config->mode == ASTERISKD_MODE_TPROXY) {
         result = asteriskd_tproxy_rule_transaction_plan_build(config, plan);
     } else if (config->mode == ASTERISKD_MODE_TUN2SOCKS) {
         result = asteriskd_tun_rule_transaction_plan_build(config, plan);

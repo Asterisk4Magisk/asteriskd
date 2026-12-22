@@ -59,7 +59,7 @@ struct asteriskd_resource_operation;
 #define ASTERISKD_PROCESS_MAX_INHERITED_ENV 1024U
 #define ASTERISKD_PROCESS_MAX_ENV_ENTRY 8192U
 #define ASTERISKD_PROCESS_MAX_INHERITED_FDS 8U
-#define ASTERISKD_PROCESS_TERM_GRACE_MILLIS 3000U
+#define ASTERISKD_PROCESS_TERM_GRACE_MILLIS 12000U
 #define ASTERISKD_PROCESS_KILL_REAP_MILLIS 5000U
 // A readiness check reads one /proc listing; a short interval keeps the
 // notice delay small for children that become ready a few hundred ms in.
@@ -425,6 +425,7 @@ struct asteriskd_config {
     struct asteriskd_matcher_config matcher;
     struct asteriskd_helper_config helper;
     struct asteriskd_service_control_config service_control;
+    bool deep_sleep;
 
 };
 
@@ -440,6 +441,7 @@ struct asteriskd_lifecycle_backend {
     int (*apply_rules)(void *);
     int (*verify)(void *);
     bool (*stop_requested)(void *);
+    int (*set_children_paused)(void *, bool);
     int (*quiesce_traffic)(void *);
     int (*remove_rules)(void *);
     int (*close_network)(void *);
@@ -577,6 +579,7 @@ struct asteriskd_process_spec {
     enum asteriskd_process_output_mode output_mode;
     bool prepare_access_log;
     bool unlimited_locked_memory;
+    bool freeze_on_pause;
 };
 
 struct asteriskd_anonymous_document {
@@ -747,7 +750,7 @@ int asteriskd_lifecycle_start(
     void *,
     const struct asteriskd_lifecycle_options *);
 int asteriskd_lifecycle_stop(struct asteriskd_lifecycle *);
-int asteriskd_lifecycle_pause(struct asteriskd_lifecycle *, bool pause_helper);
+int asteriskd_lifecycle_pause(struct asteriskd_lifecycle *, bool stop_helper);
 int asteriskd_lifecycle_resume(struct asteriskd_lifecycle *);
 int asteriskd_lifecycle_request_stop(
     struct asteriskd_lifecycle *,
@@ -901,6 +904,7 @@ struct asteriskd_child_process {
     bool owns_stdout_fd;
     bool owns_stderr_fd;
     bool owns_setup_status_fd;
+    bool resume_before_stop;
     char access_log_error[128U];
 };
 
@@ -1513,7 +1517,8 @@ enum asteriskd_poll_source_kind {
     ASTERISKD_POLL_TC_NETLINK,
     ASTERISKD_POLL_SERVICE_TIMER,
     ASTERISKD_POLL_WIFI,
-    ASTERISKD_POLL_KEYGUARD,
+    ASTERISKD_POLL_BINDER,
+    ASTERISKD_POLL_SLEEP_WAKE,
     ASTERISKD_POLL_DNS,
     ASTERISKD_POLL_SOURCE_KIND_COUNT,
 };
@@ -1847,8 +1852,10 @@ struct asteriskd_runtime_effect_backend {
     int (*open_network)(void *);
     int (*apply_rules)(void *, bool *, uint64_t *, uint32_t *);
     int (*verify)(void *);
+    int (*deep_sleep_update)(void *, struct asteriskd_deadline *);
     int (*network_immediate)(void *);
     int (*reconcile)(void *, bool *, uint64_t *, uint32_t *);
+    int (*set_children_paused)(void *, bool);
     int (*quiesce_traffic)(void *);
     int (*remove_rules)(void *);
     int (*close_network)(void *);

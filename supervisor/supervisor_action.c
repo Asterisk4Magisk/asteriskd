@@ -148,7 +148,8 @@ int asteriskd_supervisor_pump_condition(struct asteriskd_system_supervisor *syst
 
 /* Wait for a started stop coordinator. Wake at the TERM grace deadline so
  * SIGKILL goes out on time and the reap still gets the full KILL window. */
-int asteriskd_supervisor_pump_stop(struct asteriskd_system_supervisor *system) {
+static int system_pump_stop(
+    struct asteriskd_system_supervisor *system, const struct asteriskd_stop_backend *backend) {
     const struct asteriskd_stop_coordinator *coordinator = &system->stop_coordinator;
     if (coordinator->kill_deadline_milliseconds > (uint64_t)INT64_MAX) return -1;
     const int64_t term_deadline = (int64_t)coordinator->term_deadline_milliseconds;
@@ -157,16 +158,33 @@ int asteriskd_supervisor_pump_stop(struct asteriskd_system_supervisor *system) {
         .monotonic_milliseconds = (int64_t)coordinator->kill_deadline_milliseconds,
     };
     for (;;) {
-        if (asteriskd_supervisor_stop_done(system)) return 0;
         int64_t now = 0;
-        if (asteriskd_supervisor_runtime_clock(system, &now) != 0 ||
-            now >= deadline.monotonic_milliseconds) return -1;
+        if (asteriskd_supervisor_runtime_clock(system, &now) != 0) return -1;
+        system->stop_result =
+            asteriskd_stop_coordinator_poll(&system->stop_coordinator, backend, (uint64_t)now);
+        if (system->stop_result != ASTERISKD_STOP_PENDING) return 0;
         struct asteriskd_deadline iteration = deadline;
         if (now < term_deadline) iteration.monotonic_milliseconds = term_deadline;
         struct asteriskd_runtime_delta delta;
         if (asteriskd_runtime_pump_once(system->runtime, &iteration, &delta) != 0) return -1;
         if (asteriskd_supervisor_accept_pump_delta(system, &delta) != 0) return -1;
     }
+}
+
+int asteriskd_supervisor_finish_stop(
+    struct asteriskd_system_supervisor *system, const struct asteriskd_stop_backend *backend) {
+    if (system->stop_result == ASTERISKD_STOP_PENDING) {
+        system->stopping_children = true;
+        if (system_pump_stop(system, backend) != 0) system->stop_result = ASTERISKD_STOP_FAILED;
+        system->stopping_children = false;
+    }
+    // A consumed SIGCHLD may be the only notification for a child without a pidfd.
+    struct asteriskd_runtime_delta delta;
+    asteriskd_runtime_delta_init(&delta);
+    if (asteriskd_supervisor_runtime_reap_children(system, &delta) != 0 ||
+        asteriskd_supervisor_accept_pump_delta(system, &delta) != 0)
+        return -1;
+    return system->stop_result == ASTERISKD_STOP_COMPLETE ? 0 : -1;
 }
 
 static int system_action_signal_unverified(
@@ -187,19 +205,16 @@ static int system_action_cleanup(struct asteriskd_system_supervisor *system,
             ASTERISKD_PROCESS_KILL_REAP_MILLIS)) return -1;
 
     if (system->action_identity_ready) {
-        if (asteriskd_system_process_backends_init(&system->process_context,
-                spec, spec, &system->readiness_backend, &system->stop_backend) != 0) return -1;
+        // The action spec expires on return. Keep the core and helper bindings intact.
+        struct asteriskd_system_process_context context;
+        struct asteriskd_readiness_backend readiness;
+        struct asteriskd_stop_backend stop;
+        if (asteriskd_system_process_backends_init(&context, spec, spec, &readiness, &stop) != 0)
+            return -1;
         asteriskd_stop_coordinator_init(&system->stop_coordinator);
-        system->stopping_children = true;
         system->stop_result = asteriskd_stop_coordinator_begin(
-            &system->stop_coordinator, NULL, &system->action_identity,
-            &system->stop_backend, (uint64_t)now);
-        if (system->stop_result == ASTERISKD_STOP_PENDING &&
-            asteriskd_supervisor_pump_stop(system) != 0) {
-            system->stop_result = ASTERISKD_STOP_FAILED;
-        }
-        system->stopping_children = false;
-        if (system->stop_result != ASTERISKD_STOP_COMPLETE) return -1;
+            &system->stop_coordinator, NULL, &system->action_identity, &stop, (uint64_t)now);
+        if (asteriskd_supervisor_finish_stop(system, &stop) != 0) return -1;
         system->action_reaped = true;
         system->action_exit = system->stop_coordinator.helper.exit_status;
         return 0;
