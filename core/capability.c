@@ -1,7 +1,7 @@
 // Copyright 2026, Asterisk4Magisk contributors
 // SPDX-License-Identifier: GPL-3.0
 
-#include "asteriskd.h"
+#include "core/config.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -172,7 +172,6 @@ int asteriskd_platform_capability_ensure(
             "platform capability discovery failed" : "platform capability tool not found");
         return 0;
     }
-    result->tool_found = true;
     size_t rule_count = sizeof(capability_rules) / sizeof(capability_rules[0]);
     if (result->tool_kind == ASTERISKD_CAPABILITY_TOOL_LIVE_POLICY) {
         // One live load patches every rule; each extra run reloads the whole policy.

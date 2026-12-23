@@ -1,7 +1,7 @@
 // Copyright 2026, Asterisk4Magisk contributors
 // SPDX-License-Identifier: GPL-3.0
 
-#include "asteriskd.h"
+#include "network/network.h"
 #include "core/compat.h"
 
 #ifdef __linux__
@@ -168,16 +168,6 @@ static int system_bpf_program_info(
     return 0;
 }
 
-static int system_bpf_pin_program(void *context, int fd, const char *path) {
-    (void)context;
-    if (fd < 0 || path == NULL || path[0] != '/') return -1;
-    union bpf_attr attributes;
-    memset(&attributes, 0, sizeof(attributes));
-    attributes.bpf_fd = (uint32_t)fd;
-    attributes.pathname = (uint64_t)(uintptr_t)path;
-    return system_bpf(BPF_OBJ_PIN, &attributes);
-}
-
 static int system_close(void *context, int fd) {
     (void)context;
     return close(fd);
@@ -224,26 +214,16 @@ static const struct asteriskd_bpf_pin_probe_backend bpf_pin_probe_backend = {
     .close_fd = system_close,
 };
 
-static const struct asteriskd_bpf_map_backend bpf_map_backend = {
+static const struct asteriskd_bpf_backend bpf_backend = {
     .context = NULL,
     .open_pinned = system_bpf_open_path,
-    .get_info = system_bpf_map_info,
     .update = system_bpf_map_update,
-    .get_next = system_bpf_map_next,
     .delete_key = system_bpf_map_delete,
-    .close = system_close,
-};
-
-static const struct asteriskd_bpf_program_backend bpf_program_backend = {
-    .context = NULL,
-    .open_program = system_bpf_open_path,
     .program_info = system_bpf_program_info,
-    .open_pinned_map = system_bpf_open_path,
     .open_map = system_bpf_map_id,
     .map_info = system_bpf_map_info,
     .map_next = system_bpf_map_next,
     .map_lookup = system_bpf_map_lookup,
-    .pin_program = system_bpf_pin_program,
     .close = system_close,
 };
 
@@ -265,12 +245,8 @@ static const struct asteriskd_bpf_pin_ownership_backend bpf_pin_backend = {
     .unlink_exact = system_bpf_pin_unlink,
 };
 
-const struct asteriskd_bpf_map_backend *asteriskd_system_bpf_map_backend(void) {
-    return &bpf_map_backend;
-}
-
-const struct asteriskd_bpf_program_backend *asteriskd_system_bpf_program_backend(void) {
-    return &bpf_program_backend;
+const struct asteriskd_bpf_backend *asteriskd_system_bpf_backend(void) {
+    return &bpf_backend;
 }
 
 const struct asteriskd_bpf_pin_ownership_backend *
@@ -441,8 +417,7 @@ const struct asteriskd_network_backend *asteriskd_system_network_backend(void) {
 
 #else
 
-const struct asteriskd_bpf_map_backend *asteriskd_system_bpf_map_backend(void) { return NULL; }
-const struct asteriskd_bpf_program_backend *asteriskd_system_bpf_program_backend(void) { return NULL; }
+const struct asteriskd_bpf_backend *asteriskd_system_bpf_backend(void) { return NULL; }
 const struct asteriskd_network_backend *asteriskd_system_network_backend(void) { return NULL; }
 
 #endif

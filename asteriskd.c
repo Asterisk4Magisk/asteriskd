@@ -1,7 +1,8 @@
 // Copyright 2026, Asterisk4Magisk contributors
 // SPDX-License-Identifier: GPL-3.0
 
-#include "asteriskd.h"
+#include "core/log.h"
+#include "runtime/runtime.h"
 #include "network/dns.h"
 
 #include <errno.h>

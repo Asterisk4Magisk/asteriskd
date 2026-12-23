@@ -1,7 +1,7 @@
 // Copyright 2026, AsteriskAPP contributors
 // SPDX-License-Identifier: GPL-3.0
 
-#include "asteriskd.h"
+#include "service/service.h"
 
 #if defined(__linux__) || defined(__ANDROID__)
 #include <errno.h>

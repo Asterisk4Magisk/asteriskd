@@ -5,7 +5,10 @@
 #ifndef ASTERISKD_SUPERVISOR_SUPERVISOR_H
 #define ASTERISKD_SUPERVISOR_SUPERVISOR_H
 
-#include "asteriskd.h"
+#include "core/log.h"
+#include "network/network.h"
+#include "rules/rules.h"
+#include "runtime/runtime.h"
 #include "core/compat.h"
 #include "service/keyguard.h"
 #include "service/binder.h"
@@ -45,23 +48,6 @@
 extern char **environ;
 #endif
 
-/* Runtime reactor state, owned by runtime/runtime.c. */
-struct asteriskd_runtime {
-    struct asteriskd_runtime_reactor_backend backend;
-    void *backend_context;
-    bool dispatching;
-    const struct asteriskd_config *config;
-    struct asteriskd_state_document *state;
-    struct asteriskd_control_live_context live;
-    const struct asteriskd_runtime_effect_backend *effects;
-    struct asteriskd_lifecycle lifecycle;
-    struct asteriskd_runtime_delta pending_delta;
-    bool supervising;
-    bool starting_event_published;
-};
-
-bool asteriskd_runtime_lifecycle_stop_requested(void *opaque);
-
 #if defined(__linux__) || defined(__ANDROID__)
 /*
  * Captured action stdout starts at the initial size and doubles on demand.
@@ -74,7 +60,6 @@ bool asteriskd_runtime_lifecycle_stop_requested(void *opaque);
 #define SYSTEM_DNS_COMMAND_WAIT_MILLIS 2100
 #define SYSTEM_DNS_WITHDRAW_BUDGET_MILLIS 5000
 #define SYSTEM_DNS_TRANSITION_BUDGET_MILLIS 8000
-#define SYSTEM_DNS_LEGACY_RELEASE_RETRY_MILLIS 20U
 
 /* Steps of a hot DNS transition (suspend, resume or network rebuild). */
 enum system_dns_hot_stage {
@@ -171,7 +156,6 @@ struct asteriskd_system_supervisor {
     uint64_t dns_hot_deadline, dns_startup_deadline;
     uint64_t dns_hot_completed_generation;
     bool dns_regenerating;
-    uint64_t dns_release_after;
     int dns_hot_stage, dns_hot_result;
     struct asteriskd_control_request dns_hot_request;
     // Keep pending cleanup across a resident supervisor's cycle reset.
@@ -481,7 +465,7 @@ uint32_t asteriskd_supervisor_rule_categories(const struct asteriskd_config *con
 void asteriskd_supervisor_reconcile_error(
     char *error, size_t error_size, const char *message);
 int asteriskd_supervisor_reconcile_remove_phase(
-    void *opaque,
+    struct asteriskd_system_supervisor *system,
     enum asteriskd_reconcile_phase phase,
     char *error,
     size_t error_size);
@@ -489,10 +473,7 @@ int asteriskd_supervisor_reconcile_remove_tc_filters(
     struct asteriskd_system_supervisor *system,
     char *error,
     size_t error_size);
-int asteriskd_supervisor_reconcile_owned_resources(
-    struct asteriskd_system_supervisor *system,
-    char *error,
-    size_t error_size);
+void asteriskd_supervisor_reconcile_owned_resources(struct asteriskd_system_supervisor *);
 int asteriskd_supervisor_dns_prepare(struct asteriskd_system_supervisor *system);
 int asteriskd_supervisor_dns_withdraw(struct asteriskd_system_supervisor *system);
 int asteriskd_supervisor_runtime_request_dns(

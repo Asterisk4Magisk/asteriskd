@@ -1,63 +1,11 @@
 // Copyright 2026, Asterisk4Magisk contributors
 // SPDX-License-Identifier: GPL-3.0
 
-#include "asteriskd.h"
+#include "resources/resources.h"
 
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
-
-static int reconcile_owned_resources(
-    const struct asteriskd_reconcile_backend *backend,
-    struct asteriskd_reconcile_report *report,
-    char *error,
-    size_t error_size) {
-    enum asteriskd_reconcile_phase phase;
-
-    if (report != NULL) {
-        memset(report, 0, sizeof(*report));
-        report->failed_phase = ASTERISKD_RECONCILE_PHASE_COUNT;
-    }
-    if (error != NULL && error_size != 0U) error[0] = '\0';
-    if (backend == NULL || report == NULL || backend->remove_phase == NULL ||
-        backend->verify_absent == NULL) {
-        asteriskd_error_copy(error, error_size, "invalid reconcile backend");
-        return ASTERISKD_CONFIG_INVALID;
-    }
-
-    for (phase = ASTERISKD_RECONCILE_QUIESCE;
-         phase < ASTERISKD_RECONCILE_PHASE_COUNT;
-         phase = (enum asteriskd_reconcile_phase)((int)phase + 1)) {
-        int result;
-
-        report->attempted[phase] = true;
-        if (error != NULL && error_size != 0U) error[0] = '\0';
-        result = backend->remove_phase(
-            backend->context, phase, error, error_size);
-        if (result != 0) {
-            /* Cleanup is best effort; retain diagnostics without skipping later phases. */
-            if (report->failed_phase == ASTERISKD_RECONCILE_PHASE_COUNT) {
-                report->failed_phase = phase;
-            }
-            if (backend->warn != NULL) backend->warn(backend->context, phase,
-                error != NULL && error_size != 0U && error[0] != '\0'
-                    ? error : "owned resource cleanup failed");
-        }
-    }
-
-    {
-        if (error != NULL && error_size != 0U) error[0] = '\0';
-        int result = backend->verify_absent(
-            backend->context, error, error_size);
-        report->verified_absent = result == 0;
-        if (result != 0 && backend->warn != NULL) backend->warn(
-            backend->context, ASTERISKD_RECONCILE_PHASE_COUNT,
-            error != NULL && error_size != 0U && error[0] != '\0'
-                ? error : "owned resource verification failed");
-    }
-    if (error != NULL && error_size != 0U) error[0] = '\0';
-    return 0;
-}
 
 struct reconcile_output_token {
     const char *bytes;
@@ -165,23 +113,4 @@ int asteriskd_owned_policy_rule_output_count(
         offset = (size_t)(newline - bytes) + 1U;
     }
     return 0;
-}
-
-int asteriskd_reconcile_after_listener(
-    enum asteriskd_control_listener_result listener_result,
-    const struct asteriskd_reconcile_backend *backend,
-    struct asteriskd_reconcile_report *report,
-    char *error,
-    size_t error_size) {
-    if (listener_result != ASTERISKD_CONTROL_LISTENER_OK) {
-        if (report != NULL) {
-            memset(report, 0, sizeof(*report));
-            report->failed_phase = ASTERISKD_RECONCILE_PHASE_COUNT;
-        }
-        if (error != NULL && error_size != 0U) error[0] = '\0';
-        asteriskd_error_copy(error, error_size, "control listener not acquired");
-        return ASTERISKD_CONFIG_NOT_READY;
-    }
-    return reconcile_owned_resources(
-        backend, report, error, error_size);
 }

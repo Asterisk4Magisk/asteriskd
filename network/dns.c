@@ -3,7 +3,8 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
-#include "asteriskd.h"
+#include "core/config.h"
+#include "rules/marks.h"
 #include "network/dns.h"
 #include <errno.h>
 #include <stdio.h>
@@ -187,7 +188,9 @@ static int dns_accept(
         const unsigned char *payload = frame + ASTERISKD_DNS_HEADER_SIZE;
         uint32_t flags = (uint32_t)dns_read_le(payload + 44, 4);
         client->netd = dns_read_le(payload, 8);
-        if (!client->netd || dns_read_le(payload + 8, 4) != 7 || (flags & 6) != 6 ||
+        const uint32_t required = ASTERISKD_DNS_CAP_NETWORK_DISCOVERY |
+            ASTERISKD_DNS_CAP_DNS_ROUTES | ASTERISKD_DNS_CAP_DRAIN_EVENTS;
+        if (!client->netd || dns_read_le(payload + 8, 4) != 7 || (flags & required) != required ||
 #if !defined(ASTERISKD_DNS_TEST_PROBE) || ASTERISKD_DNS_TEST_PROBE != 1
             (flags & 1) ||
 #endif
@@ -214,7 +217,6 @@ static int dns_accept(
         }
         client->result =
             (uint32_t)dns_read_le(payload + 16, 4); // Supported mode mask, checked before PREPARE.
-        client->drain_events = (flags & 8U) != 0;
         if (client->result == 0) {
             asteriskd_dns_close(client);
             client->snapshot.phase = ASTERISKD_DNS_PHASE_UNSUPPORTED;

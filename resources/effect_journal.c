@@ -1,4 +1,4 @@
-#include "asteriskd.h"
+#include "resources/resources.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -27,90 +27,17 @@ static bool effect_backend_valid(const struct asteriskd_effect_backend *backend)
         backend->verify_restored != NULL;
 }
 
-static bool effect_interface_equal(
-    const char *left_name, uint32_t left_index,
-    const char *right_name, uint32_t right_index) {
-    return left_index == right_index && strcmp(left_name, right_name) == 0;
-}
-
 static bool effect_identity_equal(
-    const struct asteriskd_effect *left,
-    const struct asteriskd_effect *right) {
-    if (left->kind != right->kind) {
-        return false;
-    }
-    switch (left->kind) {
-        case ASTERISKD_EFFECT_BPF_PIN:
-            return left->resource.bpf_pin.pin_id ==
-                right->resource.bpf_pin.pin_id;
-        case ASTERISKD_EFFECT_TC_QDISC:
-            return left->resource.tc_qdisc.qdisc_id ==
-                    right->resource.tc_qdisc.qdisc_id &&
-                effect_interface_equal(
-                    left->resource.tc_qdisc.interface_name,
-                    left->resource.tc_qdisc.interface_index,
-                    right->resource.tc_qdisc.interface_name,
-                    right->resource.tc_qdisc.interface_index);
-        case ASTERISKD_EFFECT_TC_FILTER:
-            return left->resource.tc_filter.filter_id ==
-                    right->resource.tc_filter.filter_id &&
-                left->resource.tc_filter.direction ==
-                    right->resource.tc_filter.direction &&
-                effect_interface_equal(
-                    left->resource.tc_filter.interface_name,
-                    left->resource.tc_filter.interface_index,
-                    right->resource.tc_filter.interface_name,
-                    right->resource.tc_filter.interface_index);
-        case ASTERISKD_EFFECT_SYSCTL:
-            return left->resource.sysctl.sysctl_id ==
-                    right->resource.sysctl.sysctl_id &&
-                effect_interface_equal(
-                    left->resource.sysctl.interface_name,
-                    left->resource.sysctl.interface_index,
-                    right->resource.sysctl.interface_name,
-                    right->resource.sysctl.interface_index);
-        case ASTERISKD_EFFECT_TETHER_STATE:
-            return left->resource.tether_state.tether_id ==
-                    right->resource.tether_state.tether_id &&
-                effect_interface_equal(
-                    left->resource.tether_state.interface_name,
-                    left->resource.tether_state.interface_index,
-                    right->resource.tether_state.interface_name,
-                    right->resource.tether_state.interface_index);
-    }
-    return false;
-}
-
-static void effect_reuse_original(
-    struct asteriskd_effect *effect,
-    const struct asteriskd_effect *existing) {
-    switch (effect->kind) {
-        case ASTERISKD_EFFECT_BPF_PIN:
-            effect->resource.bpf_pin.original_presence =
-                existing->resource.bpf_pin.original_presence;
-            break;
-        case ASTERISKD_EFFECT_TC_QDISC:
-            effect->resource.tc_qdisc.original_presence =
-                existing->resource.tc_qdisc.original_presence;
-            break;
-        case ASTERISKD_EFFECT_TC_FILTER:
-            effect->resource.tc_filter.original_presence =
-                existing->resource.tc_filter.original_presence;
-            break;
-        case ASTERISKD_EFFECT_SYSCTL:
-            effect->resource.sysctl.original_value =
-                existing->resource.sysctl.original_value;
-            break;
-        case ASTERISKD_EFFECT_TETHER_STATE:
-            effect->resource.tether_state.original_active =
-                existing->resource.tether_state.original_active;
-            break;
-    }
+    const struct asteriskd_sysctl_resource *left,
+    const struct asteriskd_sysctl_resource *right) {
+    return left->sysctl_id == right->sysctl_id &&
+        left->interface_index == right->interface_index &&
+        strcmp(left->interface_name, right->interface_name) == 0;
 }
 
 static size_t effect_find(
     const struct asteriskd_effect_journal *journal,
-    const struct asteriskd_effect *effect) {
+    const struct asteriskd_sysctl_resource *effect) {
     size_t index;
     for (index = 0U; index < journal->count; ++index) {
         if (effect_identity_equal(&journal->entries[index], effect)) {
@@ -133,10 +60,10 @@ static void effect_remove(
 
 int asteriskd_effect_journal_apply(
     struct asteriskd_effect_journal *journal,
-    const struct asteriskd_effect *effect,
+    const struct asteriskd_sysctl_resource *effect,
     const struct asteriskd_effect_backend *backend,
     char *error, size_t error_size) {
-    struct asteriskd_effect candidate;
+    struct asteriskd_sysctl_resource candidate;
     size_t existing_index;
     int result;
 
@@ -148,7 +75,7 @@ int asteriskd_effect_journal_apply(
     candidate = *effect;
     existing_index = effect_find(journal, &candidate);
     if (existing_index < journal->count) {
-        effect_reuse_original(&candidate, &journal->entries[existing_index]);
+        candidate.original_value = journal->entries[existing_index].original_value;
     } else {
         if (journal->count >= ASTERISKD_MAX_VOLATILE_EFFECTS) {
             effect_error_copy(error, error_size, "effect journal is full");
@@ -186,7 +113,7 @@ int asteriskd_effect_journal_apply(
 
 int asteriskd_effect_journal_restore(
     struct asteriskd_effect_journal *journal,
-    const struct asteriskd_effect *effect,
+    const struct asteriskd_sysctl_resource *effect,
     const struct asteriskd_effect_backend *backend,
     char *error, size_t error_size) {
     effect_error_clear(error, error_size);
@@ -206,7 +133,7 @@ int asteriskd_effect_journal_restore(
 }
 
 void asteriskd_effect_journal_forget(
-    struct asteriskd_effect_journal *journal, const struct asteriskd_effect *effect) {
+    struct asteriskd_effect_journal *journal, const struct asteriskd_sysctl_resource *effect) {
     if (journal == NULL || effect == NULL) return;
     size_t index = effect_find(journal, effect);
     if (index < journal->count) effect_remove(journal, index);

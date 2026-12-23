@@ -637,7 +637,7 @@ static int system_prepare_owned_tc_identity(
             &config, &system->b2s_pin_plan) != 0 ||
         asteriskd_b2s_verify_residue(
             &config, &system->b2s_pin_plan,
-            asteriskd_system_bpf_program_backend(),
+            asteriskd_system_bpf_backend(),
             asteriskd_system_bpf_pin_ownership_backend(),
             &system->b2s_verification, error, sizeof(error)) != 0) return -1;
     system->b2s_plan_ready = true;
@@ -761,11 +761,10 @@ int asteriskd_supervisor_reconcile_remove_tc_filters(
 }
 
 int asteriskd_supervisor_reconcile_remove_phase(
-    void *opaque,
+    struct asteriskd_system_supervisor *system,
     enum asteriskd_reconcile_phase phase,
     char *error,
     size_t error_size) {
-    struct asteriskd_system_supervisor *system = opaque;
     int result = -1;
 
     if (system == NULL) return -1;
@@ -816,8 +815,7 @@ int asteriskd_supervisor_reconcile_remove_phase(
 }
 
 static int system_reconcile_verify_absent(
-    void *opaque, char *error, size_t error_size) {
-    struct asteriskd_system_supervisor *system = opaque;
+    struct asteriskd_system_supervisor *system, char *error, size_t error_size) {
 
     if (system == NULL) {
         asteriskd_supervisor_reconcile_error(error, error_size, "owned resource verification failed");
@@ -841,9 +839,8 @@ static int system_reconcile_verify_absent(
     return 0;
 }
 
-static void system_reconcile_warn(void *opaque,
+static void system_reconcile_warn(struct asteriskd_system_supervisor *system,
     enum asteriskd_reconcile_phase phase, const char *detail) {
-    struct asteriskd_system_supervisor *system = opaque;
     static const char *const names[] = {
         "quiesce", "private-chains", "policy-routing", "bpf-pins", "verification",
     };
@@ -856,43 +853,29 @@ static void system_reconcile_warn(void *opaque,
         ASTERISKD_COMPONENT_RULES, ASTERISKD_LOG_EVENT_DIAGNOSTIC, message);
 }
 
-static struct asteriskd_reconcile_backend system_reconcile_backend(
-    struct asteriskd_system_supervisor *system) {
-    const struct asteriskd_reconcile_backend backend = {
-        .context = system,
-        .remove_phase = asteriskd_supervisor_reconcile_remove_phase,
-        .verify_absent = system_reconcile_verify_absent,
-        .warn = system_reconcile_warn,
-    };
-    return backend;
-}
-
-static int system_reconcile_owned_resources_after_listener(
-    struct asteriskd_system_supervisor *system,
-    enum asteriskd_control_listener_result listener_result,
-    char *error,
-    size_t error_size) {
-    struct asteriskd_reconcile_backend backend =
-        system_reconcile_backend(system);
-    struct asteriskd_reconcile_report report;
-
+void asteriskd_supervisor_reconcile_owned_resources(struct asteriskd_system_supervisor *system) {
     asteriskd_supervisor_rule_batch_destroy(&system->rule_commands);
     asteriskd_supervisor_rule_snapshot_destroy(&system->rule_snapshot);
     system->owned_cleanup_in_progress = true;
     system->owned_snapshot_enabled = true;
-    int result = asteriskd_reconcile_after_listener(
-        listener_result, &backend, &report, error, error_size);
+
+    // The caller already owns the control listener. Run every cleanup phase even
+    // when an earlier one failed, then report any remaining resources.
+    char error[512U];
+    for (enum asteriskd_reconcile_phase phase = ASTERISKD_RECONCILE_QUIESCE;
+         phase < ASTERISKD_RECONCILE_PHASE_COUNT; ++phase) {
+        error[0] = '\0';
+        if (asteriskd_supervisor_reconcile_remove_phase(system, phase, error, sizeof(error)) != 0) {
+            system_reconcile_warn(system, phase, error[0] ? error : "owned resource cleanup failed");
+        }
+    }
+    error[0] = '\0';
+    if (system_reconcile_verify_absent(system, error, sizeof(error)) != 0) {
+        system_reconcile_warn(system, ASTERISKD_RECONCILE_PHASE_COUNT,
+            error[0] ? error : "owned resource verification failed");
+    }
     system_owned_snapshot_release(system);
     system->owned_cleanup_in_progress = false;
-    return result;
-}
-
-int asteriskd_supervisor_reconcile_owned_resources(
-    struct asteriskd_system_supervisor *system,
-    char *error,
-    size_t error_size) {
-    return system_reconcile_owned_resources_after_listener(
-        system, ASTERISKD_CONTROL_LISTENER_OK, error, error_size);
 }
 
 #endif

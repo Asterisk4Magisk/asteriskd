@@ -4,7 +4,7 @@
 #ifndef ASTERISKD_CORE_POLICY_H
 #define ASTERISKD_CORE_POLICY_H
 
-#include "asteriskd.h"
+#include "core/config.h"
 
 // parse_uid_array guarantees sorted, unique UIDs in [0, INT32_MAX].
 // Forced bypasses are separate in OUTPUT and both helper protocols. Only

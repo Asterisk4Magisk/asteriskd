@@ -1,4 +1,4 @@
-#include "asteriskd.h"
+#include "resources/resources.h"
 #include "core/policy.h"
 
 #include <stdio.h>
@@ -21,8 +21,8 @@ enum matcher_map_role {
     MATCHER_MAP_DIRECT_V6,
 };
 
-static bool backend_valid(const struct asteriskd_bpf_program_backend *backend) {
-    return backend != NULL && backend->open_program != NULL && backend->program_info != NULL &&
+static bool backend_valid(const struct asteriskd_bpf_backend *backend) {
+    return backend != NULL && backend->open_pinned != NULL && backend->program_info != NULL &&
         backend->open_map != NULL && backend->map_info != NULL && backend->map_next != NULL &&
         backend->map_lookup != NULL && backend->close != NULL;
 }
@@ -119,7 +119,7 @@ static bool map_info_matches(
 }
 
 static int verify_map(
-    const struct asteriskd_config *config, const struct asteriskd_bpf_program_backend *backend,
+    const struct asteriskd_config *config, const struct asteriskd_bpf_backend *backend,
     uint32_t id, enum matcher_map_role role) {
     unsigned char *expected = NULL;
     size_t expected_count = 0U;
@@ -212,7 +212,7 @@ static int pin_shape(
 
 static int verify_pins(
     const struct asteriskd_config *config, const struct asteriskd_matcher_pin_plan *plan,
-    const struct asteriskd_bpf_program_backend *backend,
+    const struct asteriskd_bpf_backend *backend,
     const struct asteriskd_bpf_pin_ownership_backend *ownership,
     bool allow_absent, struct asteriskd_matcher_verification *verification,
     char *error, size_t error_capacity) {
@@ -243,7 +243,7 @@ static int verify_pins(
         if (pin_shape(plan->pins[index].pin_id, &output, &direct_role) != 0) goto mismatch;
         int program_fd = -1;
         int item_result = ASTERISKD_CONFIG_IO;
-        if (backend->open_program(backend->context, plan->pins[index].path, &program_fd) != 0 ||
+        if (backend->open_pinned(backend->context, plan->pins[index].path, &program_fd) != 0 ||
             program_fd < 0) goto program_done;
         struct asteriskd_bpf_program_info info;
         memset(&info, 0, sizeof(info));
@@ -293,7 +293,7 @@ mismatch:
 
 int asteriskd_matcher_verify(
     const struct asteriskd_config *config, const struct asteriskd_matcher_pin_plan *plan,
-    const struct asteriskd_bpf_program_backend *backend,
+    const struct asteriskd_bpf_backend *backend,
     struct asteriskd_matcher_verification *verification, char *error, size_t error_capacity) {
     return verify_pins(config, plan, backend, NULL, false,
         verification, error, error_capacity);

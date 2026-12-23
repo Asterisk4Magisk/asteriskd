@@ -1,7 +1,7 @@
 // Copyright 2026, Asterisk4Magisk contributors
 // SPDX-License-Identifier: GPL-3.0
 
-#include "asteriskd.h"
+#include "rules/rules.h"
 
 #include <errno.h>
 #include <string.h>
@@ -10,7 +10,7 @@ _Static_assert((ASTERISKD_DNS_PROXY_ROUTE_MARK & ASTERISKD_MARK_MASK) == ASTERIS
     (ASTERISKD_DNS_DIRECT_MARK & ASTERISKD_MARK_MASK) != ASTERISKD_PRIMARY_MARK,
     "one proxy policy rule must cover normal and intercepted DNS traffic");
 
-static struct asteriskd_private_chain_group *transaction_add_private_group(
+struct asteriskd_private_chain_group *asteriskd_rules_add_private_group(
     struct asteriskd_rule_transaction_plan *plan,
     enum asteriskd_ip_family family,
     enum asteriskd_ip_table table,
@@ -29,7 +29,7 @@ static struct asteriskd_private_chain_group *transaction_add_private_group(
     return group;
 }
 
-static struct asteriskd_traffic_hook_group *transaction_add_hook_group(
+struct asteriskd_traffic_hook_group *asteriskd_rules_add_hook_group(
     struct asteriskd_rule_transaction_plan *plan,
     enum asteriskd_ip_family family,
     enum asteriskd_ip_table table,
@@ -50,6 +50,13 @@ static struct asteriskd_traffic_hook_group *transaction_add_hook_group(
     return group;
 }
 
+
+int asteriskd_rules_add_private_name(struct asteriskd_private_chain_group *group, const char *name) {
+    if (group == NULL || group->name_count >= ASTERISKD_RULE_TRANSACTION_MAX_NAMES) {
+        return ASTERISKD_CONFIG_INVALID;
+    }
+    return asteriskd_copy_string(group->names[group->name_count++], ASTERISKD_MAX_CHAIN_NAME, name);
+}
 int asteriskd_rules_add_jump(struct asteriskd_traffic_hook_group *group,
     enum asteriskd_builtin_chain builtin, bool insert_at_head, enum asteriskd_hook_match match,
     const char *target) {
@@ -63,7 +70,7 @@ int asteriskd_rules_add_jump(struct asteriskd_traffic_hook_group *group,
     return asteriskd_copy_string(hook->jump_target, sizeof(hook->jump_target), target);
 }
 
-static int transaction_add_echo(
+static int asteriskd_rules_add_echo(
     struct asteriskd_rule_transaction_plan *plan, enum asteriskd_ip_family family, bool hotspot) {
     bool ipv6 = family == ASTERISKD_IP_FAMILY_IPV6;
     enum asteriskd_ip_table table = ipv6 ? ASTERISKD_IP_TABLE_MANGLE : ASTERISKD_IP_TABLE_NAT;
@@ -76,7 +83,7 @@ static int transaction_add_echo(
     const char *prerouting =
         ipv6 ? catalog->fake_icmp6_prerouting_chain : catalog->fake_dns_prerouting_chain;
     struct asteriskd_private_chain_group *group =
-        transaction_add_private_group(plan, family, table, chain);
+        asteriskd_rules_add_private_group(plan, family, table, chain);
     if (group == NULL ||
         asteriskd_copy_string(group->names[0], ASTERISKD_MAX_CHAIN_NAME, output) != 0 ||
         (hotspot &&
@@ -85,7 +92,7 @@ static int transaction_add_echo(
     }
     group->name_count = hotspot ? 2U : 1U;
     struct asteriskd_traffic_hook_group *hooks =
-        transaction_add_hook_group(plan, family, table, chain, rule);
+        asteriskd_rules_add_hook_group(plan, family, table, chain, rule);
     enum asteriskd_hook_match match = ipv6 ? ASTERISKD_HOOK_ICMP6 : ASTERISKD_HOOK_ANY;
     if (asteriskd_rules_add_jump(hooks, ASTERISKD_BUILTIN_OUTPUT, true, match, output) != 0 ||
         (hotspot &&
@@ -101,12 +108,12 @@ static int transaction_add_echo(
  * hooks: its "-I 1" runs last and leaves the guard ahead of them. Appending it
  * would let an earlier ACCEPT bypass the guard.
  */
-static int transaction_add_stats_guard(
+static int asteriskd_rules_add_stats_guard(
     struct asteriskd_rule_transaction_plan *plan,
     const struct asteriskd_config *config) {
     if (!config->has_stats_api) return 0;
     static const char *const chain_name = "ASTERISK_XRAY_STATS4";
-    struct asteriskd_private_chain_group *chain = transaction_add_private_group(
+    struct asteriskd_private_chain_group *chain = asteriskd_rules_add_private_group(
         plan, ASTERISKD_IP_FAMILY_IPV4, ASTERISKD_IP_TABLE_FILTER,
         ASTERISKD_CHAIN_STATS_GUARD);
     if (chain == NULL || chain->name_count >= ASTERISKD_RULE_TRANSACTION_MAX_NAMES) {
@@ -116,7 +123,7 @@ static int transaction_add_stats_guard(
             ASTERISKD_MAX_CHAIN_NAME, chain_name) != 0) {
         return ASTERISKD_CONFIG_INVALID;
     }
-    struct asteriskd_traffic_hook_group *hook = transaction_add_hook_group(
+    struct asteriskd_traffic_hook_group *hook = asteriskd_rules_add_hook_group(
         plan, ASTERISKD_IP_FAMILY_IPV4, ASTERISKD_IP_TABLE_FILTER,
         ASTERISKD_CHAIN_STATS_GUARD, ASTERISKD_RULE_STATS_GUARD_ENTRY);
     if (hook == NULL) return ASTERISKD_CONFIG_INVALID;
@@ -190,23 +197,22 @@ int asteriskd_rule_transaction_plan_build(const struct asteriskd_config *config,
     }
     bool hotspot = config->hotspot_interface_count != 0U;
     if (config->enable_fake_icmp) {
-        if (transaction_add_echo(plan, ASTERISKD_IP_FAMILY_IPV4, hotspot) != 0 ||
-            transaction_add_echo(plan, ASTERISKD_IP_FAMILY_IPV6, hotspot) != 0)
+        if (asteriskd_rules_add_echo(plan, ASTERISKD_IP_FAMILY_IPV4, hotspot) != 0 ||
+            asteriskd_rules_add_echo(plan, ASTERISKD_IP_FAMILY_IPV6, hotspot) != 0)
             return ASTERISKD_CONFIG_INVALID;
         if (config->enable_ipv6 &&
             asteriskd_rules_add_icmp6_route(plan, config->mode == ASTERISKD_MODE_TPROXY) != 0)
             return ASTERISKD_CONFIG_INVALID;
     } else if (config->enable_fake_dns) {
         // The legacy FakeIP redirect also applies to unselected incoming interfaces.
-        if (transaction_add_echo(plan, ASTERISKD_IP_FAMILY_IPV4, true) != 0)
+        if (asteriskd_rules_add_echo(plan, ASTERISKD_IP_FAMILY_IPV4, true) != 0)
             return ASTERISKD_CONFIG_INVALID;
     }
-    if (transaction_add_stats_guard(plan, config) != 0) {
+    if (asteriskd_rules_add_stats_guard(plan, config) != 0) {
         return ASTERISKD_CONFIG_INVALID;
     }
     if (config->has_stats_api && !stats_guard_is_last_output_head_hook(plan)) {
         return ASTERISKD_CONFIG_INVALID;
     }
-    plan->hooks_are_last = true;
     return 0;
 }

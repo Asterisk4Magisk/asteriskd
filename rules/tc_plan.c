@@ -1,4 +1,4 @@
-#include "asteriskd.h"
+#include "rules/rules.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -13,14 +13,13 @@ static bool slot_valid(enum asteriskd_tc_slot_state slot) {
     return slot >= ASTERISKD_TC_SLOT_ABSENT && slot <= ASTERISKD_TC_SLOT_FOREIGN;
 }
 
-static struct asteriskd_tc_plan_operation *append_operation(
-    struct asteriskd_tc_plan *plan, enum asteriskd_tc_plan_operation_kind kind,
+static struct asteriskd_resource_operation *append_operation(
+    struct asteriskd_tc_plan *plan,
     enum asteriskd_resource_operation_kind operation_kind) {
     if (plan->operation_count >= sizeof(plan->operations) / sizeof(plan->operations[0])) return NULL;
-    struct asteriskd_tc_plan_operation *operation = &plan->operations[plan->operation_count++];
+    struct asteriskd_resource_operation *operation = &plan->operations[plan->operation_count++];
     memset(operation, 0, sizeof(*operation));
-    operation->kind = kind;
-    operation->operation.kind = operation_kind;
+    operation->kind = operation_kind;
     return operation;
 }
 
@@ -30,10 +29,10 @@ static void copy_interface(char destination[ASTERISKD_MAX_INTERFACE_NAME], const
 
 static int append_route_localnet(
     struct asteriskd_tc_plan *plan, const struct asteriskd_tc_interface_probe *probe) {
-    struct asteriskd_tc_plan_operation *operation = append_operation(
-        plan, ASTERISKD_TC_PLAN_SET_ROUTE_LOCALNET, ASTERISKD_RESOURCE_OPERATION_SYSCTL);
+    struct asteriskd_resource_operation *operation = append_operation(
+        plan, ASTERISKD_RESOURCE_OPERATION_SYSCTL);
     if (operation == NULL) return -1;
-    struct asteriskd_sysctl_resource *resource = &operation->operation.resource.sysctl;
+    struct asteriskd_sysctl_resource *resource = &operation->resource.sysctl;
     resource->sysctl_id = ASTERISKD_SYSCTL_ROUTE_LOCALNET;
     copy_interface(resource->interface_name, probe->interface_name);
     resource->interface_index = probe->interface_index;
@@ -44,14 +43,13 @@ static int append_route_localnet(
 
 static int append_qdisc(
     struct asteriskd_tc_plan *plan, const struct asteriskd_tc_interface_probe *probe) {
-    struct asteriskd_tc_plan_operation *operation = append_operation(
-        plan, ASTERISKD_TC_PLAN_CREATE_CLSACT, ASTERISKD_RESOURCE_OPERATION_TC_QDISC);
+    struct asteriskd_resource_operation *operation = append_operation(
+        plan, ASTERISKD_RESOURCE_OPERATION_TC_QDISC);
     if (operation == NULL) return -1;
-    struct asteriskd_tc_qdisc_resource *resource = &operation->operation.resource.tc_qdisc;
+    struct asteriskd_tc_qdisc_resource *resource = &operation->resource.tc_qdisc;
     resource->qdisc_id = ASTERISKD_QDISC_HOTSPOT_CLSACT;
     copy_interface(resource->interface_name, probe->interface_name);
     resource->interface_index = probe->interface_index;
-    resource->original_presence = false;
     return 0;
 }
 
@@ -59,14 +57,10 @@ static int append_filter(
     struct asteriskd_tc_plan *plan, const struct asteriskd_tc_interface_probe *probe,
     enum asteriskd_tc_direction direction) {
     bool ingress = direction == ASTERISKD_TC_DIRECTION_INGRESS;
-    struct asteriskd_tc_plan_operation *operation = append_operation(plan,
-        ingress ? ASTERISKD_TC_PLAN_CREATE_INGRESS : ASTERISKD_TC_PLAN_CREATE_EGRESS,
+    struct asteriskd_resource_operation *operation = append_operation(plan,
         ASTERISKD_RESOURCE_OPERATION_TC_FILTER);
     if (operation == NULL) return -1;
-    operation->priority = ASTERISKD_HOTSPOT_TC_PRIORITY;
-    operation->handle = ASTERISKD_HOTSPOT_TC_HANDLE;
-    operation->direct_action = true;
-    struct asteriskd_tc_filter_resource *resource = &operation->operation.resource.tc_filter;
+    struct asteriskd_tc_filter_resource *resource = &operation->resource.tc_filter;
     resource->filter_id = ingress ? ASTERISKD_FILTER_HOTSPOT_INGRESS :
         ASTERISKD_FILTER_HOTSPOT_EGRESS;
     resource->direction = direction;
@@ -74,7 +68,6 @@ static int append_filter(
     resource->interface_index = probe->interface_index;
     resource->program_id = ingress ? ASTERISKD_PROGRAM_BPF2SOCKS_INGRESS :
         ASTERISKD_PROGRAM_BPF2SOCKS_EGRESS;
-    resource->original_presence = false;
     return 0;
 }
 

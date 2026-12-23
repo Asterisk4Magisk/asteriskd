@@ -1,7 +1,7 @@
 // Copyright 2026, Asterisk4Magisk contributors
 // SPDX-License-Identifier: GPL-3.0
 
-#include "asteriskd.h"
+#include "rules/rules.h"
 
 bool asteriskd_hotspot_tc_enabled(const struct asteriskd_config *config) {
     return config->hotspot_interface_count != 0U &&

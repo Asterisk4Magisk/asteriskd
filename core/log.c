@@ -7,7 +7,8 @@
 #endif
 #endif
 
-#include "asteriskd.h"
+#include "core/log.h"
+#include "process/process.h"
 
 #include <errno.h>
 #include <stdarg.h>
@@ -27,9 +28,6 @@
 #define LOG_MAX_SERIALIZED (256U * 1024U)
 
 static const char *const level_names[] = {"debug", "info", "warning", "error"};
-static const char *const component_names[] = {
-    "runtime", "core", "helper", "matcher", "rules", "network", "state", "log", "control",
-};
 static const char *const event_names[] = {
     "starting", "running", "stopping", "stopped", "child-output", "state-loaded",
     "state-saved", "state-invalid", "network-changed", "capability-adjusted",
@@ -276,9 +274,11 @@ static bool local_time_valid(const struct asteriskd_local_time *value) {
         value->utc_offset_minutes >= -1439 && value->utc_offset_minutes <= 1439;
 }
 
-#ifndef _WIN32
-static int system_local_time(void *context, struct asteriskd_local_time *out) {
-    (void)context;
+static int system_local_time(struct asteriskd_local_time *out) {
+#ifdef _WIN32
+    (void)out;
+    return -1;
+#else
     struct timespec now;
     if (clock_gettime(CLOCK_REALTIME, &now) != 0) return -1;
     struct tm local;
@@ -295,13 +295,10 @@ static int system_local_time(void *context, struct asteriskd_local_time *out) {
         .utc_offset_minutes = offset,
     };
     return 0;
+#endif
 }
 
-static const struct asteriskd_clock_backend system_clock_backend = {
-    .local_time = system_local_time,
-    .context = NULL,
-};
-
+#ifndef _WIN32
 static int system_log_open_root(void *context, uint32_t flags, int *fd) {
     (void)context;
     uint32_t required = ASTERISKD_LOG_OPEN_DIRECTORY | ASTERISKD_LOG_OPEN_CLOEXEC;
@@ -435,7 +432,6 @@ static int open_log_path(
     void *context,
     int *out,
     int *parent_out,
-    struct asteriskd_log_file_metadata *parent_metadata_out,
     char *error,
     size_t error_size) {
     uint32_t directory_flags = ASTERISKD_LOG_OPEN_DIRECTORY | ASTERISKD_LOG_OPEN_CLOEXEC;
@@ -513,7 +509,6 @@ static int open_log_path(
             }
             *out = next;
             *parent_out = current;
-            *parent_metadata_out = current_metadata;
             return ASTERISKD_LOG_OK;
         }
         if (backend->close_fd(context, current) != 0) {
@@ -543,10 +538,8 @@ static int log_open_append_fd_with_backend(
     }
     int fd = -1;
     int parent_fd = -1;
-    struct asteriskd_log_file_metadata parent_metadata;
-    memset(&parent_metadata, 0, sizeof(parent_metadata));
     if (open_log_path(path, nofollow, file_backend, file_context, &fd, &parent_fd,
-            &parent_metadata, error, error_size) != ASTERISKD_LOG_OK) {
+            error, error_size) != ASTERISKD_LOG_OK) {
         return ASTERISKD_LOG_IO;
     }
     if (file_backend->close_fd(file_context, parent_fd) != 0) {
@@ -597,7 +590,6 @@ static int log_open_with_backend(
     const char *path,
     const unsigned char *secret,
     size_t secret_length,
-    const struct asteriskd_clock_backend *clock,
     const struct asteriskd_log_file_backend *file_backend,
     void *file_context,
     char *error,
@@ -607,8 +599,8 @@ static int log_open_with_backend(
         logger->fd = -1;
         logger->parent_fd = -1;
     }
-    if (logger == NULL || !lexical_log_path_valid(path) || clock == NULL ||
-        clock->local_time == NULL || !file_backend_complete(file_backend) ||
+    if (logger == NULL || !lexical_log_path_valid(path) ||
+        !file_backend_complete(file_backend) ||
         secret_length >= ASTERISKD_MAX_SECRET_KEY || (secret_length != 0U && secret == NULL) ||
         (secret_length != 0U &&
          (memchr(secret, '\r', secret_length) != NULL || memchr(secret, '\n', secret_length) != NULL))) {
@@ -617,11 +609,9 @@ static int log_open_with_backend(
     }
     int fd = -1;
     int parent_fd = -1;
-    struct asteriskd_log_file_metadata parent_metadata;
-    memset(&parent_metadata, 0, sizeof(parent_metadata));
     if (open_log_path(
             path, false, file_backend, file_context, &fd, &parent_fd,
-            &parent_metadata, NULL, 0U) != ASTERISKD_LOG_OK) {
+            NULL, 0U) != ASTERISKD_LOG_OK) {
         asteriskd_error_format(error, error_size, "open structured log failed");
         return ASTERISKD_LOG_IO;
     }
@@ -629,11 +619,7 @@ static int log_open_with_backend(
     logger->fd_owned = true;
     logger->parent_fd = parent_fd;
     logger->parent_fd_owned = true;
-    logger->parent_mode = parent_metadata.mode;
-    logger->parent_uid = parent_metadata.uid;
-    logger->parent_gid = parent_metadata.gid;
     logger->opened = true;
-    logger->clock = *clock;
     logger->file_backend = file_backend;
     logger->file_context = file_context;
     if (secret_length != 0U) memcpy(logger->age_secret, secret, secret_length);
@@ -647,14 +633,12 @@ int asteriskd_log_open(
     const char *path,
     const unsigned char *secret,
     size_t secret_length,
-    const struct asteriskd_clock_backend *clock,
     char *error,
     size_t error_size) {
 #ifdef _WIN32
     (void)path;
     (void)secret;
     (void)secret_length;
-    (void)clock;
     if (logger != NULL) {
         memset(logger, 0, sizeof(*logger));
         logger->fd = -1;
@@ -662,9 +646,8 @@ int asteriskd_log_open(
     asteriskd_error_format(error, error_size, "real structured log requires Linux; use injected host backend");
     return ASTERISKD_LOG_IO;
 #else
-    const struct asteriskd_clock_backend *selected_clock = clock == NULL ? &system_clock_backend : clock;
     return log_open_with_backend(
-        logger, path, secret, secret_length, selected_clock,
+        logger, path, secret, secret_length,
         &system_log_backend, NULL, error, error_size);
 #endif
 }
@@ -709,7 +692,7 @@ static int write_log_object(
         message_length = length;
     }
     struct asteriskd_local_time now;
-    if (logger->clock.local_time(logger->clock.context, &now) != 0 || !local_time_valid(&now)) {
+    if (system_local_time(&now) != 0 || !local_time_valid(&now)) {
         free(redacted);
         logger->failed = true;
         return ASTERISKD_LOG_IO;
@@ -722,7 +705,7 @@ static int write_log_object(
         "{\"timestamp\":\"%04d-%02d-%02dT%02d:%02d:%02d.%03d%c%02u:%02u\",\"level\":\"%s\"," 
         "\"component\":\"%s\",\"event\":\"%s\",\"stream\":",
         now.year, now.month, now.day, now.hour, now.minute, now.second, now.millisecond,
-        sign, magnitude / 60U, magnitude % 60U, level_names[level], component_names[component], event_names[event]);
+        sign, magnitude / 60U, magnitude % 60U, level_names[level], asteriskd_component_names[component], event_names[event]);
     builder_raw(&builder, "null,\"message\":");
     builder_json_bytes(&builder, message, message_length);
     builder_raw(&builder, ",\"truncated\":false}\n");
@@ -770,7 +753,6 @@ void asteriskd_log_diagnostic(enum asteriskd_log_level level,
         struct diagnostic_sink sink = {.write = write_sink, .context = context};
         const struct asteriskd_log_file_backend backend = {.write_fd = diagnostic_write};
         logger->opened = true;
-        logger->clock = system_clock_backend;
         logger->file_backend = &backend;
         logger->file_context = &sink;
         (void)asteriskd_log_line(logger, level, component,

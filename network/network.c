@@ -3,6 +3,7 @@
 
 #include "network/netd.h"
 #include "network/netlink.h"
+#include "rules/rules.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -290,7 +291,7 @@ static struct asteriskd_network_effect_request *pending_ipv6_request(
     for (size_t index = 0U; index < runtime->immediate_request_count; ++index) {
         if (runtime->immediate_requests[index].clear_tether) continue;
         struct asteriskd_sysctl_resource *sysctl =
-            &runtime->immediate_requests[index].effect.resource.sysctl;
+            &runtime->immediate_requests[index].sysctl;
         if (sysctl->sysctl_id == ASTERISKD_SYSCTL_DISABLE_IPV6 &&
             sysctl->interface_index == interface_index &&
             strcmp(sysctl->interface_name, interface_name) == 0) {
@@ -309,12 +310,11 @@ static int queue_ipv6_request(
     if (!request) request = network_new_request(runtime);
     if (!request) return ASTERISKD_CONFIG_NO_MEMORY;
     memset(request, 0, sizeof(*request));
-    request->effect.kind = ASTERISKD_EFFECT_SYSCTL;
-    request->effect.resource.sysctl.sysctl_id = ASTERISKD_SYSCTL_DISABLE_IPV6;
-    (void)snprintf(request->effect.resource.sysctl.interface_name,
-        sizeof(request->effect.resource.sysctl.interface_name), "%s", interface_name);
-    request->effect.resource.sysctl.interface_index = interface_index;
-    request->effect.resource.sysctl.desired_value = 1U;
+    request->sysctl.sysctl_id = ASTERISKD_SYSCTL_DISABLE_IPV6;
+    (void)snprintf(request->sysctl.interface_name,
+        sizeof(request->sysctl.interface_name), "%s", interface_name);
+    request->sysctl.interface_index = interface_index;
+    request->sysctl.desired_value = 1U;
     request->restore = restore;
     return 0;
 }

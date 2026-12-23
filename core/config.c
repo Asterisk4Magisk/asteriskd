@@ -7,7 +7,7 @@
 #endif
 #endif
 
-#include "asteriskd.h"
+#include "core/config.h"
 #include "core/policy.h"
 
 #include <ctype.h>
@@ -823,24 +823,29 @@ static int parse_service_control(
     return 0;
 }
 
+static int parse_port(const struct asteriskd_json_document *document, size_t token, uint16_t *out) {
+    uint32_t value = 0U;
+    if (parse_u32(document, token, &value) != 0 || value == 0U || value > 65535U) return -1;
+    *out = (uint16_t)value;
+    return 0;
+}
+
 static int parse_mode_options(
     const struct asteriskd_json_document *document,
     size_t object,
     struct asteriskd_config *config) {
-    static const char *const names[] = {"transparentPort", "tunnelName"};
-    size_t values[2];
-    if (object_fields(document, object, names, 2U, values) != 0) return -1;
+    static const char *const names[] = {"transparentPort", "tunnelName", "commandApiPort"};
+    size_t values[3];
+    if (object_fields(document, object, names, 3U, values) != 0) return -1;
     if (document->tokens[values[0]].type != ASTERISKD_JSON_NULL) {
-        uint32_t port = 0U;
-        if (parse_u32(document, values[0], &port) != 0 || port == 0U || port > 65535U) return -1;
-        config->has_transparent_port = true;
-        config->transparent_port = (uint16_t)port;
+        if (parse_port(document, values[0], &config->transparent_port) != 0) return -1;
     }
     if (document->tokens[values[1]].type != ASTERISKD_JSON_NULL) {
-        config->has_tunnel_name = true;
         if (copy_string(document, values[1], config->tunnel_name, sizeof(config->tunnel_name)) != 0 ||
             !asteriskd_interface_name_valid(config->tunnel_name)) return -1;
     }
+    if (document->tokens[values[2]].type != ASTERISKD_JSON_NULL &&
+        parse_port(document, values[2], &config->command_api_port) != 0) return -1;
     return 0;
 }
 
@@ -855,13 +860,6 @@ static int parse_matcher(
         copy_string(document, values[0], config->matcher.executable_path, sizeof(config->matcher.executable_path)) != 0 ||
         !path_is_normal(config->matcher.executable_path)) return -1;
     config->matcher.enabled = true;
-    return 0;
-}
-
-static int parse_port(const struct asteriskd_json_document *document, size_t token, uint16_t *out) {
-    uint32_t value = 0U;
-    if (parse_u32(document, token, &value) != 0 || value == 0U || value > 65535U) return -1;
-    *out = (uint16_t)value;
     return 0;
 }
 
@@ -1018,8 +1016,6 @@ static int parse_helper(
 }
 
 static int validate_cross_fields(struct asteriskd_config *config) {
-    if (config->mode == ASTERISKD_MODE_EBPF &&
-        config->readiness_timeout_milliseconds < ASTERISKD_EBPF_SURVIVAL_MILLIS) return -1;
     if (config->core_type != ASTERISKD_CORE_MIHOMO && config->has_age_secret_key) return -1;
     if (config->enable_ipv6 && config->disable_system_ipv6) return -1;
     if (config->enable_fake_dns) {
@@ -1028,10 +1024,9 @@ static int validate_cross_fields(struct asteriskd_config *config) {
         unsigned long prefix = strtoul(slash + 1, NULL, 10);
         if (prefix < 1UL || prefix > 30UL) return -1;
     } else if (config->has_fake_dns_ipv4_pool) return -1;
-    if ((config->mode == ASTERISKD_MODE_TPROXY) != config->has_transparent_port ||
-        (config->mode == ASTERISKD_MODE_TUN) != config->has_tunnel_name) return -1;
-    if (config->mode != ASTERISKD_MODE_TPROXY && config->has_transparent_port) return -1;
-    if (config->mode != ASTERISKD_MODE_TUN && config->has_tunnel_name) return -1;
+    if ((config->mode == ASTERISKD_MODE_TPROXY) != (config->transparent_port != 0U) ||
+        (config->mode == ASTERISKD_MODE_TUN) != (config->tunnel_name[0] != '\0') ||
+        (config->mode == ASTERISKD_MODE_EBPF) != (config->command_api_port != 0U)) return -1;
     if ((config->mode == ASTERISKD_MODE_TUN2SOCKS && config->helper.type != ASTERISKD_HELPER_HEV_SOCKS5_TUNNEL) ||
         (config->mode == ASTERISKD_MODE_BPF2SOCKS && config->helper.type != ASTERISKD_HELPER_BPF2SOCKS) ||
         ((config->mode == ASTERISKD_MODE_TPROXY || config->mode == ASTERISKD_MODE_TUN || config->mode == ASTERISKD_MODE_EBPF) && config->helper.type != ASTERISKD_HELPER_NONE)) return -1;
@@ -1073,20 +1068,9 @@ static int validate_cross_fields(struct asteriskd_config *config) {
             config->proxy_private_cidr_count != 0U || config->bypass_private_cidr_count != 0U ||
             config->app_policy_mode != ASTERISKD_APP_POLICY_GLOBAL || config->uid_count != 0U ||
             config->bypass_uid_count != 0U || config->has_direct_cidr_paths ||
-            config->matcher.enabled || config->helper.type != ASTERISKD_HELPER_NONE ||
-            config->has_transparent_port || config->has_stats_api ||
-            (config->mode == ASTERISKD_MODE_EBPF && config->has_tunnel_name)))
+            config->has_stats_api))
         return -1;
     return 0;
-}
-
-static bool supported(const struct asteriskd_config *config) {
-    if (config->owner == ASTERISKD_OWNER_NG && config->core_type == ASTERISKD_CORE_XRAY) {
-        return config->mode == ASTERISKD_MODE_TPROXY || config->mode == ASTERISKD_MODE_TUN2SOCKS || config->mode == ASTERISKD_MODE_BPF2SOCKS;
-    }
-    if (config->owner == ASTERISKD_OWNER_BOX && config->core_type == ASTERISKD_CORE_SING_BOX) return true;
-    if (config->owner == ASTERISKD_OWNER_META && config->core_type == ASTERISKD_CORE_MIHOMO) return config->mode != ASTERISKD_MODE_EBPF;
-    return false;
 }
 
 static int parse_dns_enhancement(const struct asteriskd_json_document *document,
@@ -1173,9 +1157,6 @@ static int config_parse(
         "logPath", "mode", "core", "network", "modeOptions", "matcher", "helper", "serviceControl", "dnsEnhancement",
         "runtimeEventReceiver", "statsApi", "deepSleep",
     };
-    static const char *const owners[] = {"asteriskng", "asteriskbox", "asteriskmeta"};
-    static const char *const cores[] = {"xray", "sing-box", "mihomo"};
-    static const char *const modes[] = {"tproxy", "tun", "tun2socks", "bpf2socks", "ebpf"};
     size_t values[18];
     size_t schema_token = TOKEN_NONE;
     uint32_t schema = 0U;
@@ -1189,11 +1170,9 @@ static int config_parse(
         copy_string(&document, values[4], config->core_config_path, sizeof(config->core_config_path)) != 0 || !path_is_normal(config->core_config_path) ||
         copy_string(&document, values[5], config->state_path, sizeof(config->state_path)) != 0 || !path_is_normal(config->state_path) ||
         copy_string(&document, values[6], config->log_path, sizeof(config->log_path)) != 0 || !path_is_normal(config->log_path)) goto invalid;
-    config->schema_version = schema;
-    config->version = schema;
-    if (parse_enum_string(&document, values[1], owners, 3U, &owner) != 0 ||
-        parse_enum_string(&document, values[2], cores, 3U, &core) != 0 ||
-        parse_enum_string(&document, values[7], modes, 5U, &mode) != 0) goto invalid;
+    if (parse_enum_string(&document, values[1], asteriskd_owner_names, ASTERISKD_OWNER_COUNT, &owner) != 0 ||
+        parse_enum_string(&document, values[2], asteriskd_core_names, ASTERISKD_CORE_COUNT, &core) != 0 ||
+        parse_enum_string(&document, values[7], asteriskd_mode_names, ASTERISKD_MODE_COUNT, &mode) != 0) goto invalid;
     config->owner = (enum asteriskd_owner)owner;
     config->core_type = (enum asteriskd_core_type)core;
     config->mode = (enum asteriskd_mode)mode;
@@ -1211,7 +1190,7 @@ static int config_parse(
     }
     if (result == ASTERISKD_CONFIG_NO_MEMORY) goto no_memory;
     if (result != 0 || validate_cross_fields(config) != 0) goto invalid;
-    if (!supported(config)) {
+    if (!asteriskd_combination_supported(config->owner, config->core_type, config->mode)) {
         asteriskd_json_document_destroy(&document);
         config_destroy(config);
         asteriskd_error_format(message, message_size, "unsupported combination");
@@ -1232,36 +1211,24 @@ invalid:
     return ASTERISKD_CONFIG_INVALID;
 }
 
+static void close_config_fd(int fd) {
+#ifdef _WIN32
+    (void)_close(fd);
+#else
+    (void)close(fd);
+#endif
+}
+
 void asteriskd_runtime_directory_release(struct asteriskd_runtime_directory *directory) {
     if (directory == NULL) return;
-    if (directory->owned && directory->fd >= 0) {
-        if (directory->close_owned_fd != NULL) {
-            directory->close_owned_fd(directory->close_context, directory->fd);
-        } else {
-#ifdef _WIN32
-            (void)_close(directory->fd);
-#else
-            (void)close(directory->fd);
-#endif
-        }
-    }
+    if (directory->owned && directory->fd >= 0) close_config_fd(directory->fd);
     memset(directory, 0, sizeof(*directory));
     directory->fd = -1;
 }
 
 void asteriskd_loaded_config_release(struct asteriskd_loaded_config *loaded) {
     if (loaded == NULL) return;
-    if (loaded->config_fd_owned && loaded->config_fd >= 0) {
-        if (loaded->close_owned_fd != NULL) {
-            loaded->close_owned_fd(loaded->close_context, loaded->config_fd);
-        } else {
-#ifdef _WIN32
-            (void)_close(loaded->config_fd);
-#else
-            (void)close(loaded->config_fd);
-#endif
-        }
-    }
+    if (loaded->config_fd_owned && loaded->config_fd >= 0) close_config_fd(loaded->config_fd);
     asteriskd_runtime_directory_release(&loaded->directory);
     config_destroy(&loaded->config);
     memset(loaded, 0, sizeof(*loaded));
@@ -1665,8 +1632,6 @@ int asteriskd_config_load(
         asteriskd_loaded_config_release(loaded);
         return result;
     }
-    loaded->config_device = (uint64_t)config_status.st_dev;
-    loaded->config_inode = (uint64_t)config_status.st_ino;
     return 0;
 }
 #else

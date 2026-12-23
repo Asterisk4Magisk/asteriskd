@@ -5,7 +5,8 @@
 #define _GNU_SOURCE
 #endif
 
-#include "asteriskd.h"
+#include "core/log.h"
+#include "process/process.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -543,37 +544,54 @@ const struct asteriskd_process_identity_backend *asteriskd_system_process_identi
 #endif
 }
 
-static const char *readiness_interface_name(
-    const struct asteriskd_config *config,
-    enum asteriskd_child_role role) {
-    if (role == ASTERISKD_CHILD_CORE && config->mode == ASTERISKD_MODE_TUN) {
-        return config->tunnel_name;
+// Interface names borrow the loaded configuration for this service cycle.
+static int readiness_target(const struct asteriskd_config *config, enum asteriskd_child_role role,
+    struct asteriskd_readiness_target *target) {
+    target->kind = ASTERISKD_READINESS_PORT;
+    if (role == ASTERISKD_CHILD_CORE) {
+        switch (config->mode) {
+            case ASTERISKD_MODE_TPROXY:
+                target->port = config->transparent_port;
+                break;
+            case ASTERISKD_MODE_TUN:
+                target->kind = ASTERISKD_READINESS_INTERFACE;
+                target->interface_name = config->tunnel_name;
+                return 0;
+            case ASTERISKD_MODE_TUN2SOCKS:
+                target->port = config->helper.value.hev.socks_port;
+                break;
+            case ASTERISKD_MODE_BPF2SOCKS:
+                target->port = config->helper.value.bpf.socks_port;
+                break;
+            case ASTERISKD_MODE_EBPF:
+                target->port = config->command_api_port;
+                break;
+            default:
+                return ASTERISKD_CONFIG_INVALID;
+        }
+    } else if (role == ASTERISKD_CHILD_HELPER && config->mode == ASTERISKD_MODE_TUN2SOCKS) {
+        target->kind = ASTERISKD_READINESS_INTERFACE;
+        target->interface_name = config->helper.value.hev.tunnel_name;
+        return 0;
+    } else if (role == ASTERISKD_CHILD_HELPER && config->mode == ASTERISKD_MODE_BPF2SOCKS) {
+        target->port = config->helper.value.bpf.bridge_port;
+    } else {
+        return ASTERISKD_CONFIG_INVALID;
     }
-    if (role == ASTERISKD_CHILD_HELPER && config->mode == ASTERISKD_MODE_TUN2SOCKS) {
-        return config->helper.value.hev.tunnel_name;
-    }
-    return NULL;
-}
-
-static bool readiness_role_valid(
-    const struct asteriskd_config *config, enum asteriskd_child_role role) {
-    return role == ASTERISKD_CHILD_CORE ||
-        (role == ASTERISKD_CHILD_HELPER &&
-            (config->mode == ASTERISKD_MODE_TUN2SOCKS ||
-             config->mode == ASTERISKD_MODE_BPF2SOCKS));
+    return target->port != 0U ? 0 : ASTERISKD_CONFIG_INVALID;
 }
 
 int asteriskd_readiness_preflight(
     const struct asteriskd_config *config,
     enum asteriskd_child_role role,
     const struct asteriskd_readiness_backend *backend) {
+    struct asteriskd_readiness_target target;
     if (config == NULL || backend == NULL || backend->interface_exists == NULL ||
-        !readiness_role_valid(config, role)) return ASTERISKD_CONFIG_INVALID;
-    const char *interface_name = readiness_interface_name(config, role);
-    if (interface_name == NULL) return 0;
+        readiness_target(config, role, &target) != 0) return ASTERISKD_CONFIG_INVALID;
+    if (target.kind != ASTERISKD_READINESS_INTERFACE) return 0;
     bool exists = false;
     if (backend->interface_exists(
-            backend->context, interface_name, &exists) != 0) return ASTERISKD_READINESS_IO;
+            backend->context, target.interface_name, &exists) != 0) return ASTERISKD_READINESS_IO;
     return exists ? ASTERISKD_READINESS_CONFLICT : 0;
 }
 
@@ -587,31 +605,23 @@ int asteriskd_readiness_init(
     if (config == NULL || tracker == NULL || backend == NULL ||
         backend->child_alive == NULL || backend->listener_ready == NULL ||
         backend->interface_exists == NULL ||
-        !readiness_role_valid(config, role) ||
+        readiness_target(config, role, &tracker->target) != 0 ||
         now_milliseconds > UINT64_MAX - config->readiness_timeout_milliseconds) {
         return ASTERISKD_CONFIG_INVALID;
     }
-    if (config->mode == ASTERISKD_MODE_EBPF) {
-        if (config->readiness_timeout_milliseconds < ASTERISKD_EBPF_SURVIVAL_MILLIS)
-            return ASTERISKD_CONFIG_INVALID;
-        tracker->ready_after_milliseconds = now_milliseconds + ASTERISKD_EBPF_SURVIVAL_MILLIS;
-    }
     tracker->role = role;
-    tracker->mode = config->mode;
     tracker->deadline_milliseconds = now_milliseconds + config->readiness_timeout_milliseconds;
     tracker->initialized = true;
     return 0;
 }
 
 int asteriskd_readiness_poll(
-    const struct asteriskd_config *config,
-    struct asteriskd_readiness_tracker *tracker,
+    const struct asteriskd_readiness_tracker *tracker,
     const struct asteriskd_child_identity *identity,
     const struct asteriskd_readiness_backend *backend,
     uint64_t now_milliseconds,
     bool stop_requested) {
-    if (config == NULL || tracker == NULL || identity == NULL || backend == NULL ||
-        !tracker->initialized || tracker->mode != config->mode ||
+    if (tracker == NULL || !tracker->initialized || identity == NULL || backend == NULL ||
         backend->child_alive == NULL || backend->listener_ready == NULL ||
         backend->interface_exists == NULL) return ASTERISKD_CONFIG_INVALID;
     if (stop_requested) return ASTERISKD_READINESS_STOP_REQUESTED;
@@ -621,39 +631,11 @@ int asteriskd_readiness_poll(
     }
     if (!child_alive) return ASTERISKD_READINESS_CHILD_LOST;
     bool ready = false;
-    if (tracker->role == ASTERISKD_CHILD_CORE && config->mode == ASTERISKD_MODE_TPROXY) {
-        if (backend->listener_ready(
-                backend->context, identity->pid, config->transparent_port, &ready) != 0) {
-            return ASTERISKD_READINESS_IO;
-        }
-    } else if (tracker->role == ASTERISKD_CHILD_CORE && config->mode == ASTERISKD_MODE_TUN) {
-        if (backend->interface_exists(
-                backend->context, config->tunnel_name, &ready) != 0) return ASTERISKD_READINESS_IO;
-    } else if (tracker->role == ASTERISKD_CHILD_CORE && config->mode == ASTERISKD_MODE_TUN2SOCKS) {
-        const struct asteriskd_hev_helper_config *hev = &config->helper.value.hev;
-        if (backend->listener_ready(backend->context, identity->pid, hev->socks_port, &ready) != 0) {
-            return ASTERISKD_READINESS_IO;
-        }
-    } else if (tracker->role == ASTERISKD_CHILD_CORE && config->mode == ASTERISKD_MODE_BPF2SOCKS) {
-        const struct asteriskd_bpf_helper_config *bpf = &config->helper.value.bpf;
-        if (backend->listener_ready(backend->context, identity->pid, bpf->socks_port, &ready) != 0) {
-            return ASTERISKD_READINESS_IO;
-        }
-    } else if (tracker->role == ASTERISKD_CHILD_CORE && config->mode == ASTERISKD_MODE_EBPF) {
-        ready = now_milliseconds >= tracker->ready_after_milliseconds;
-    } else if (tracker->role == ASTERISKD_CHILD_HELPER && config->mode == ASTERISKD_MODE_TUN2SOCKS) {
-        if (backend->interface_exists(
-                backend->context, config->helper.value.hev.tunnel_name, &ready) != 0) {
-            return ASTERISKD_READINESS_IO;
-        }
-    } else if (tracker->role == ASTERISKD_CHILD_HELPER && config->mode == ASTERISKD_MODE_BPF2SOCKS) {
-        const struct asteriskd_bpf_helper_config *bpf = &config->helper.value.bpf;
-        if (backend->listener_ready(backend->context, identity->pid, bpf->bridge_port, &ready) != 0) {
-            return ASTERISKD_READINESS_IO;
-        }
-    } else {
-        return ASTERISKD_CONFIG_INVALID;
-    }
+    const struct asteriskd_readiness_target *target = &tracker->target;
+    int result = target->kind == ASTERISKD_READINESS_INTERFACE
+        ? backend->interface_exists(backend->context, target->interface_name, &ready)
+        : backend->listener_ready(backend->context, identity->pid, target->port, &ready);
+    if (result != 0) return ASTERISKD_READINESS_IO;
     if (ready) return ASTERISKD_READINESS_READY;
     return now_milliseconds >= tracker->deadline_milliseconds ?
         ASTERISKD_READINESS_TIMEOUT : ASTERISKD_READINESS_PENDING;
@@ -661,32 +643,15 @@ int asteriskd_readiness_poll(
 
 /* Describe the probe used by asteriskd_readiness_poll for failure diagnostics. */
 int asteriskd_readiness_target_describe(
-    const struct asteriskd_config *config,
-    enum asteriskd_child_role role,
+    const struct asteriskd_readiness_target *target,
     char *out,
     size_t size) {
     if (out == NULL || size == 0U) return ASTERISKD_CONFIG_INVALID;
     out[0] = '\0';
-    if (config == NULL || !readiness_role_valid(config, role)) return ASTERISKD_CONFIG_INVALID;
-    int written = -1;
-    if (role == ASTERISKD_CHILD_CORE && config->mode == ASTERISKD_MODE_TPROXY) {
-        written = snprintf(out, size, "tcp-listener:%u", (unsigned)config->transparent_port);
-    } else if (role == ASTERISKD_CHILD_CORE && config->mode == ASTERISKD_MODE_TUN) {
-        written = snprintf(out, size, "interface:%s", config->tunnel_name);
-    } else if (role == ASTERISKD_CHILD_CORE && config->mode == ASTERISKD_MODE_TUN2SOCKS) {
-        written = snprintf(out, size, "tcp-listener:%u",
-            (unsigned)config->helper.value.hev.socks_port);
-    } else if (role == ASTERISKD_CHILD_CORE && config->mode == ASTERISKD_MODE_BPF2SOCKS) {
-        written = snprintf(out, size, "tcp-listener:%u",
-            (unsigned)config->helper.value.bpf.socks_port);
-    } else if (role == ASTERISKD_CHILD_CORE && config->mode == ASTERISKD_MODE_EBPF) {
-        written = snprintf(out, size, "%s", "none");
-    } else if (role == ASTERISKD_CHILD_HELPER && config->mode == ASTERISKD_MODE_TUN2SOCKS) {
-        written = snprintf(out, size, "interface:%s", config->helper.value.hev.tunnel_name);
-    } else if (role == ASTERISKD_CHILD_HELPER && config->mode == ASTERISKD_MODE_BPF2SOCKS) {
-        written = snprintf(out, size, "tcp-listener:%u",
-            (unsigned)config->helper.value.bpf.bridge_port);
-    }
+    if (target == NULL) return ASTERISKD_CONFIG_INVALID;
+    int written = target->kind == ASTERISKD_READINESS_INTERFACE
+        ? snprintf(out, size, "interface:%s", target->interface_name)
+        : snprintf(out, size, "tcp-listener:%u", (unsigned)target->port);
     if (written < 0 || (size_t)written >= size) {
         out[0] = '\0';
         return ASTERISKD_CONFIG_INVALID;
@@ -905,7 +870,6 @@ int asteriskd_child_setup_stream_feed(
         }
         if (message.kind == ASTERISKD_CHILD_SETUP_WARNING_NOFILE && !stream->nofile_warning && !stream->fatal) {
             stream->nofile_warning = true;
-            stream->nofile_error_number = message.error_number;
         } else if (message.kind == ASTERISKD_CHILD_SETUP_FATAL && !stream->fatal) {
             stream->fatal = true;
             stream->fatal_error_number = message.error_number;
@@ -927,7 +891,6 @@ int asteriskd_child_setup_stream_feed(
 
 #if defined(__linux__)
 struct system_child_setup_context {
-    int captured_parent_pid;
     int stdout_fd;
     int stderr_fd;
     int status_fd;
@@ -1226,7 +1189,6 @@ int asteriskd_process_spawn_system(
         (void)close(stderr_pipe[0]);
         (void)close(status_pipe[0]);
         struct system_child_setup_context context = {
-            .captured_parent_pid = captured_parent_pid,
             .stdout_fd = capture ? stdout_pipe[1] : output_fd,
             .stderr_fd = capture ? stderr_pipe[1] : output_fd,
             .status_fd = status_pipe[1],

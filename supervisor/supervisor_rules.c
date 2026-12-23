@@ -151,9 +151,8 @@ static const struct asteriskd_route_effect *system_find_route_effect(
     return NULL;
 }
 
-static int system_route_record(struct asteriskd_system_supervisor *system,
+static int system_route_record(
     const struct asteriskd_route_effect *effect, struct asteriskd_resource_operation *record) {
-    (void)system;
     memset(record, 0, sizeof(*record));
     if (effect->kind == ASTERISKD_ROUTE_EFFECT_IP_RULE) {
         record->kind = ASTERISKD_RESOURCE_OPERATION_IP_RULE;
@@ -163,11 +162,7 @@ static int system_route_record(struct asteriskd_system_supervisor *system,
         record->kind = ASTERISKD_RESOURCE_OPERATION_ROUTE;
         record->resource.route.family = effect->family;
         record->resource.route.route_id = effect->route_id;
-        if (snprintf(record->resource.route.interface_name,
-                sizeof(record->resource.route.interface_name), "%s",
-                effect->interface_name) <= 0) return -1;
-        record->resource.route.interface_index = if_nametoindex(effect->interface_name);
-        if (record->resource.route.interface_index == 0U) return -1;
+        if (if_nametoindex(effect->interface_name) == 0U) return -1;
     } else {
         return -1;
     }
@@ -247,7 +242,7 @@ static int system_run_matcher_loader(struct asteriskd_system_supervisor *system)
         stage = "exit";
     } else if (asteriskd_matcher_verify(
             &system->loaded_config.config, &system->matcher_pin_plan,
-            asteriskd_system_bpf_program_backend(), &system->matcher_verification,
+            asteriskd_system_bpf_backend(), &system->matcher_verification,
             error, sizeof(error)) != 0) {
         stage = "verify";
     }
@@ -274,7 +269,7 @@ static bool system_b2s_pins_ready(void *opaque) {
         return true;
     if (asteriskd_b2s_verify(
             &system->loaded_config.config, &system->b2s_pin_plan,
-            asteriskd_system_bpf_program_backend(), &system->b2s_verification,
+            asteriskd_system_bpf_backend(), &system->b2s_verification,
             system->b2s_verify_error, sizeof(system->b2s_verify_error)) == 0) {
         system->b2s_verified = true;
         return true;
@@ -388,27 +383,27 @@ static int system_sysctl_write(
 }
 
 static int system_effect_probe_original(
-    void *opaque, struct asteriskd_effect *effect,
+    void *opaque, struct asteriskd_sysctl_resource *effect,
     char *error, size_t error_size) {
     uint8_t value = 0U;
     (void)opaque;
-    if (effect == NULL || effect->kind != ASTERISKD_EFFECT_SYSCTL ||
-        asteriskd_supervisor_sysctl_read(&effect->resource.sysctl, &value) != 0) {
+    if (effect == NULL ||
+        asteriskd_supervisor_sysctl_read(effect, &value) != 0) {
         asteriskd_supervisor_reconcile_error(error, error_size,
             "failed to read original sysctl value");
         return -1;
     }
-    effect->resource.sysctl.original_value = value;
+    effect->original_value = value;
     return 0;
 }
 
 static int system_effect_apply_one(
-    void *opaque, const struct asteriskd_effect *effect,
+    void *opaque, const struct asteriskd_sysctl_resource *effect,
     char *error, size_t error_size) {
     (void)opaque;
-    if (effect == NULL || effect->kind != ASTERISKD_EFFECT_SYSCTL ||
-        system_sysctl_write(&effect->resource.sysctl,
-            effect->resource.sysctl.desired_value) != 0) {
+    if (effect == NULL ||
+        system_sysctl_write(effect,
+            effect->desired_value) != 0) {
         asteriskd_supervisor_reconcile_error(error, error_size, "failed to apply sysctl value");
         return -1;
     }
@@ -416,11 +411,11 @@ static int system_effect_apply_one(
 }
 
 static int system_effect_verify_value(
-    const struct asteriskd_effect *effect, uint8_t expected,
+    const struct asteriskd_sysctl_resource *effect, uint8_t expected,
     char *error, size_t error_size) {
     uint8_t value = 0U;
-    if (effect == NULL || effect->kind != ASTERISKD_EFFECT_SYSCTL ||
-        asteriskd_supervisor_sysctl_read(&effect->resource.sysctl, &value) != 0 ||
+    if (effect == NULL ||
+        asteriskd_supervisor_sysctl_read(effect, &value) != 0 ||
         value != expected) {
         asteriskd_supervisor_reconcile_error(error, error_size, "sysctl verification failed");
         return -1;
@@ -429,37 +424,37 @@ static int system_effect_verify_value(
 }
 
 static int system_effect_verify_applied_one(
-    void *opaque, const struct asteriskd_effect *effect,
+    void *opaque, const struct asteriskd_sysctl_resource *effect,
     char *error, size_t error_size) {
     (void)opaque;
     return system_effect_verify_value(effect,
-        effect->resource.sysctl.desired_value, error, error_size);
+        effect->desired_value, error, error_size);
 }
 
 static int system_effect_undo_one(
-    void *opaque, const struct asteriskd_effect *effect,
+    void *opaque, const struct asteriskd_sysctl_resource *effect,
     char *error, size_t error_size) {
     (void)opaque;
-    if (effect != NULL && effect->kind == ASTERISKD_EFFECT_SYSCTL) {
-        int written = system_sysctl_write(&effect->resource.sysctl,
-            effect->resource.sysctl.original_value);
+    if (effect != NULL) {
+        int written = system_sysctl_write(effect,
+            effect->original_value);
         if (written == 0 || written == 1) return 0;
         uint8_t value = 0U;
         // The old link may disappear while the write is in progress.
-        if (asteriskd_supervisor_sysctl_read(&effect->resource.sysctl, &value) == 1) return 0;
+        if (asteriskd_supervisor_sysctl_read(effect, &value) == 1) return 0;
     }
     asteriskd_supervisor_reconcile_error(error, error_size, "failed to restore sysctl value");
     return -1;
 }
 
 static int system_effect_verify_restored_one(
-    void *opaque, const struct asteriskd_effect *effect,
+    void *opaque, const struct asteriskd_sysctl_resource *effect,
     char *error, size_t error_size) {
     (void)opaque;
     int result = system_effect_verify_value(effect,
-        effect->resource.sysctl.original_value, error, error_size);
+        effect->original_value, error, error_size);
     uint8_t value = 0U;
-    if (result != 0 && asteriskd_supervisor_sysctl_read(&effect->resource.sysctl, &value) == 1) {
+    if (result != 0 && asteriskd_supervisor_sysctl_read(effect, &value) == 1) {
         if (error != NULL && error_size != 0U) error[0] = '\0';
         return 0;
     }
@@ -483,14 +478,10 @@ int asteriskd_supervisor_effect_apply_sysctl(
     struct asteriskd_system_supervisor *system,
     const struct asteriskd_sysctl_resource *resource,
     char *error, size_t error_size) {
-    struct asteriskd_effect effect;
     struct asteriskd_effect_backend backend = asteriskd_supervisor_effect_backend(system);
     if (system == NULL || resource == NULL) return -1;
-    memset(&effect, 0, sizeof(effect));
-    effect.kind = ASTERISKD_EFFECT_SYSCTL;
-    effect.resource.sysctl = *resource;
     return asteriskd_effect_journal_apply(
-        &system->volatile_effects, &effect, &backend, error, error_size);
+        &system->volatile_effects, resource, &backend, error, error_size);
 }
 
 static bool system_rule_operation_kind(enum asteriskd_resource_operation_kind kind) {
@@ -523,13 +514,12 @@ static int system_apply_operations(void *opaque, const struct asteriskd_resource
         }
         return single_result;
     }
-    bool rule_batch = system_rule_operation_kind(records[0].kind);
-    for (size_t index = 0U; rule_batch && index < count; ++index) {
-        enum asteriskd_resource_operation_kind kind = records[index].kind;
-        rule_batch = kind == ASTERISKD_RESOURCE_OPERATION_IPTABLES_CHAIN ||
-            kind == ASTERISKD_RESOURCE_OPERATION_IPTABLES_RULE ||
-            kind == ASTERISKD_RESOURCE_OPERATION_IP_RULE ||
-            kind == ASTERISKD_RESOURCE_OPERATION_ROUTE;
+    bool rule_batch = true;
+    for (size_t index = 0U; index < count; ++index) {
+        if (!system_rule_operation_kind(records[index].kind)) {
+            rule_batch = false;
+            break;
+        }
     }
     if (rule_batch) {
         if (asteriskd_supervisor_rule_batch_begin(&system->rule_commands) != 0) {
@@ -769,7 +759,7 @@ static int system_rules_apply_plan(
         records[count++] = plan->private_groups[index].operation;
     }
     for (size_t index = 0U; index < plan->route_count; ++index) {
-        if (system_route_record(system, &plan->routes[index], &records[count]) != 0) return -1;
+        if (system_route_record(&plan->routes[index], &records[count]) != 0) return -1;
         ++count;
     }
     for (size_t index = 0U; index < plan->hook_group_count; ++index) {
@@ -815,7 +805,7 @@ static int system_rules_apply_route(
     void *opaque, const struct asteriskd_route_effect *effect) {
     struct asteriskd_system_supervisor *system = opaque;
     struct asteriskd_resource_operation record;
-    if (system_route_record(system, effect, &record) != 0) {
+    if (system_route_record(effect, &record) != 0) {
         asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_RULES,
             "route rules apply failed: detail=route record is invalid");
         return -1;
@@ -929,8 +919,7 @@ int asteriskd_supervisor_network_effect_dispatch(void *opaque,
         asteriskd_supervisor_clear_tether(system, request->tether_interface);
         return 0;
     }
-    if (request->effect.kind != ASTERISKD_EFFECT_SYSCTL) return ASTERISKD_STATE_INVALID;
-    const struct asteriskd_sysctl_resource *sysctl = &request->effect.resource.sysctl;
+    const struct asteriskd_sysctl_resource *sysctl = &request->sysctl;
     char message[160U];
     uint8_t current = 0U;
     int present = asteriskd_supervisor_sysctl_read(sysctl, &current);
@@ -940,7 +929,7 @@ int asteriskd_supervisor_network_effect_dispatch(void *opaque,
         int applied = asteriskd_supervisor_effect_apply_sysctl(system, sysctl, error, error_size);
         // It may also disappear while the value is probed or written; nothing is left to guard.
         if (applied != 0 && asteriskd_supervisor_sysctl_read(sysctl, &current) == 1) {
-            asteriskd_effect_journal_forget(&system->volatile_effects, &request->effect);
+            asteriskd_effect_journal_forget(&system->volatile_effects, sysctl);
             if (error != NULL && error_size != 0U) error[0] = '\0';
             return 0;
         }
@@ -955,14 +944,14 @@ int asteriskd_supervisor_network_effect_dispatch(void *opaque,
     struct asteriskd_effect_backend backend = asteriskd_supervisor_effect_backend(system);
     if (present == 1) {
         // The interface is gone, so there is nothing left to restore.
-        asteriskd_effect_journal_forget(&system->volatile_effects, &request->effect);
+        asteriskd_effect_journal_forget(&system->volatile_effects, sysctl);
         return 0;
     }
     char restore_error[128U] = {0};
     int restored = asteriskd_effect_journal_restore(&system->volatile_effects,
-        &request->effect, &backend, restore_error, sizeof(restore_error));
+        sysctl, &backend, restore_error, sizeof(restore_error));
     if (restored != 0 && asteriskd_supervisor_sysctl_read(sysctl, &current) == 1) {
-        asteriskd_effect_journal_forget(&system->volatile_effects, &request->effect);
+        asteriskd_effect_journal_forget(&system->volatile_effects, sysctl);
         return 0;
     }
     // A failed restore stays journaled; graceful cleanup retries it.

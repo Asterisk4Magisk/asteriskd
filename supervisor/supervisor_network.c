@@ -383,7 +383,7 @@ int asteriskd_supervisor_reconcile_iptables_local_bypass(
 int asteriskd_supervisor_reconcile_b2s_local_maps(
     struct asteriskd_system_supervisor *system, bool ipv6_only) {
     if (system->loaded_config.config.mode != ASTERISKD_MODE_BPF2SOCKS) return 0;
-    const struct asteriskd_bpf_map_backend *backend = asteriskd_system_bpf_map_backend();
+    const struct asteriskd_bpf_backend *backend = asteriskd_system_bpf_backend();
     if (!system->b2s_verified || !backend || !system->local_address_snapshot_active) return -1;
     const struct asteriskd_address_set *sets[] = {
         &system->local_ipv4_snapshot, &system->local_ipv6_snapshot,
@@ -565,7 +565,7 @@ static int system_reconcile_hotspot_tc_interface(
     if (asteriskd_tc_install_plan_build(&system->loaded_config.config,
             &probe, &plan, error, sizeof(error)) != 0) goto failed;
     for (size_t operation = 0U; operation < plan.operation_count; ++operation) {
-        if (system_tc_apply_record(system, &plan.operations[operation].operation) != 0) goto failed;
+        if (system_tc_apply_record(system, &plan.operations[operation]) != 0) goto failed;
     }
     return 0;
 
@@ -573,9 +573,7 @@ failed:
     if (asteriskd_supervisor_interface_state(name, index) != 1) return -1;
     // The old link's TC state vanished with it. Do not restore its sysctl to a
     // replacement link with the same name; a later link event reconciles that link.
-    struct asteriskd_effect effect = {.kind = ASTERISKD_EFFECT_SYSCTL};
-    effect.resource.sysctl = sysctl;
-    asteriskd_effect_journal_forget(&system->volatile_effects, &effect);
+    asteriskd_effect_journal_forget(&system->volatile_effects, &sysctl);
     return 0;
 }
 
@@ -584,13 +582,12 @@ failed:
 static void system_forget_gone_hotspot_sysctls(struct asteriskd_system_supervisor *system) {
     struct asteriskd_effect_journal *journal = &system->volatile_effects;
     for (size_t index = journal->count; index > 0U; --index) {
-        const struct asteriskd_effect *entry = &journal->entries[index - 1U];
-        if (entry->kind != ASTERISKD_EFFECT_SYSCTL ||
-            entry->resource.sysctl.sysctl_id != ASTERISKD_SYSCTL_ROUTE_LOCALNET ||
-            entry->resource.sysctl.interface_index == 0U ||
-            asteriskd_supervisor_interface_state(entry->resource.sysctl.interface_name,
-                entry->resource.sysctl.interface_index) != 1) continue;
-        struct asteriskd_effect stale = *entry;
+        const struct asteriskd_sysctl_resource *entry = &journal->entries[index - 1U];
+        if (entry->sysctl_id != ASTERISKD_SYSCTL_ROUTE_LOCALNET ||
+            entry->interface_index == 0U ||
+            asteriskd_supervisor_interface_state(entry->interface_name,
+                entry->interface_index) != 1) continue;
+        struct asteriskd_sysctl_resource stale = *entry;
         asteriskd_effect_journal_forget(journal, &stale);
     }
 }

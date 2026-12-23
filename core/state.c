@@ -7,7 +7,7 @@
 #endif
 #endif
 
-#include "asteriskd.h"
+#include "core/state.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -22,35 +22,10 @@
 #include <unistd.h>
 #endif
 
-static const char *const phase_names[] = {
-    "validating", "acquiring", "starting", "applying-rules",
-    "running", "stopping", "stopped", "failed", "paused",
-};
-
-static const char *const owner_names[] = {"asteriskng", "asteriskbox", "asteriskmeta"};
-static const char *const core_names[] = {"xray", "sing-box", "mihomo"};
-static const char *const mode_names[] = {"tproxy", "tun", "tun2socks", "bpf2socks", "ebpf"};
 static const char *const child_role_names[] = {"core", "helper"};
 static const char *const child_type_names[] = {
     "xray", "sing-box", "mihomo", "hev-socks5-tunnel", "bpf2socks",
 };
-static const char *const component_names[] = {
-    "runtime", "core", "helper", "matcher", "rules", "network", "state", "log", "control",
-};
-static const char *const failure_names[] = {
-    "start_failed", "readiness_timeout", "child_exited", "state_invalid", "state_incompatible",
-    "resource_collision", "io_error", "stop_failed", "internal_error",
-};
-static const char *const category_names[] = {
-    "tproxy", "routing", "dns", "fake-dns", "local-bypass", "hotspot", "tc", "bpf", "ipv6-guard",
-};
-
-static bool owner_core_valid(enum asteriskd_owner owner, enum asteriskd_core_type core) {
-    return (owner == ASTERISKD_OWNER_NG && core == ASTERISKD_CORE_XRAY) ||
-        (owner == ASTERISKD_OWNER_BOX && core == ASTERISKD_CORE_SING_BOX) ||
-        (owner == ASTERISKD_OWNER_META && core == ASTERISKD_CORE_MIHOMO);
-}
-
 static bool bytes_are_zero(const void *bytes, size_t length) {
     const unsigned char *cursor = bytes;
     for (size_t index = 0U; index < length; ++index) {
@@ -119,7 +94,7 @@ static bool document_valid(const struct asteriskd_state_document *document) {
         document->owner < 0 || document->owner > ASTERISKD_OWNER_META ||
         document->core_type < 0 || document->core_type > ASTERISKD_CORE_MIHOMO ||
         document->mode < 0 || document->mode > ASTERISKD_MODE_EBPF ||
-        !owner_core_valid(document->owner, document->core_type) ||
+        !asteriskd_owner_core_valid(document->owner, document->core_type) ||
         !failure_valid(&document->failure) ||
         (document->matcher.active && !document->matcher.configured) ||
         (document->matcher.configured &&
@@ -178,7 +153,7 @@ int asteriskd_state_document_init(
     if (document == NULL) return ASTERISKD_STATE_INVALID;
     memset(document, 0, sizeof(*document));
     if (owner < 0 || owner > ASTERISKD_OWNER_META || core < 0 || core > ASTERISKD_CORE_MIHOMO ||
-        mode < 0 || mode > ASTERISKD_MODE_EBPF || !owner_core_valid(owner, core)) {
+        mode < 0 || mode > ASTERISKD_MODE_EBPF || !asteriskd_owner_core_valid(owner, core)) {
         return ASTERISKD_STATE_INVALID;
     }
     document->schema_version = ASTERISKD_STATE_VERSION;
@@ -330,16 +305,6 @@ bool asteriskd_state_is_stopped(const struct asteriskd_state_document *document)
     return document_valid(document) && document->phase == ASTERISKD_PHASE_STOPPED;
 }
 
-const char *asteriskd_mode_name(enum asteriskd_mode mode) {
-    return (size_t)mode < sizeof(mode_names) / sizeof(mode_names[0])
-        ? mode_names[mode] : "invalid";
-}
-
-const char *asteriskd_failure_code_name(enum asteriskd_failure_code code) {
-    return (size_t)code < sizeof(failure_names) / sizeof(failure_names[0])
-        ? failure_names[code] : "invalid";
-}
-
 static const char *boolean_name(bool value) { return value ? "true" : "false"; }
 
 static void serialize_child(
@@ -378,13 +343,13 @@ static int state_serialize(
     }
     struct asteriskd_text_writer builder = {0};
     asteriskd_text_writer_literal(&builder, "{\"schemaVersion\":2,\"phase\":");
-    asteriskd_text_writer_json_string(&builder, phase_names[document->phase]);
+    asteriskd_text_writer_json_string(&builder, asteriskd_phase_names[document->phase]);
     asteriskd_text_writer_literal(&builder, ",\"owner\":");
-    asteriskd_text_writer_json_string(&builder, owner_names[document->owner]);
+    asteriskd_text_writer_json_string(&builder, asteriskd_owner_names[document->owner]);
     asteriskd_text_writer_literal(&builder, ",\"coreType\":");
-    asteriskd_text_writer_json_string(&builder, core_names[document->core_type]);
+    asteriskd_text_writer_json_string(&builder, asteriskd_core_names[document->core_type]);
     asteriskd_text_writer_literal(&builder, ",\"mode\":");
-    asteriskd_text_writer_json_string(&builder, mode_names[document->mode]);
+    asteriskd_text_writer_json_string(&builder, asteriskd_mode_names[document->mode]);
     asteriskd_text_writer_literal(&builder, ",\"children\":{\"core\":");
     serialize_child(&builder, document->children.core_present, &document->children.core);
     asteriskd_text_writer_literal(&builder, ",\"helper\":");
@@ -400,7 +365,7 @@ static int state_serialize(
     for (int category = 0; category < (int)ASTERISKD_RULE_CATEGORY_COUNT; ++category) {
         if ((document->rules.categories & ASTERISKD_RULE_CATEGORY_BIT(category)) == 0U) continue;
         if (!first) asteriskd_text_writer_literal(&builder, ",");
-        asteriskd_text_writer_json_string(&builder, category_names[category]);
+        asteriskd_text_writer_json_string(&builder, asteriskd_category_names[category]);
         first = false;
     }
     asteriskd_text_writer_literal(&builder, "]},\"failure\":");
@@ -408,9 +373,9 @@ static int state_serialize(
         asteriskd_text_writer_literal(&builder, "null");
     } else {
         asteriskd_text_writer_literal(&builder, "{\"code\":");
-        asteriskd_text_writer_json_string(&builder, failure_names[document->failure.code]);
+        asteriskd_text_writer_json_string(&builder, asteriskd_failure_names[document->failure.code]);
         asteriskd_text_writer_literal(&builder, ",\"component\":");
-        asteriskd_text_writer_json_string(&builder, component_names[document->failure.component]);
+        asteriskd_text_writer_json_string(&builder, asteriskd_component_names[document->failure.component]);
         asteriskd_text_writer_literal(&builder, ",\"message\":");
         asteriskd_text_writer_json_string(&builder, document->failure.message);
         asteriskd_text_writer_literal(&builder, ",\"exitCode\":");
@@ -435,262 +400,80 @@ static int state_serialize(
 }
 
 #ifndef _WIN32
-static enum asteriskd_file_kind system_file_kind(mode_t mode) {
-    if (S_ISREG(mode)) return ASTERISKD_FILE_REGULAR;
-    if (S_ISDIR(mode)) return ASTERISKD_FILE_DIRECTORY;
-    if (S_ISFIFO(mode)) return ASTERISKD_FILE_FIFO;
-    if (S_ISCHR(mode) || S_ISBLK(mode)) return ASTERISKD_FILE_DEVICE;
-    if (S_ISLNK(mode)) return ASTERISKD_FILE_SYMLINK;
-    return ASTERISKD_FILE_OTHER;
+static int verify_store_directory(const struct asteriskd_runtime_directory *directory) {
+    struct stat info;
+    if (fstat(directory->fd, &info) != 0) return ASTERISKD_STATE_IO;
+    return S_ISDIR(info.st_mode) && (uint64_t)info.st_dev == directory->device &&
+        (uint64_t)info.st_ino == directory->inode ? ASTERISKD_STATE_OK : ASTERISKD_STATE_INVALID;
 }
-
-static int system_fstat(
-    void *context,
-    int fd,
-    uint64_t *device,
-    uint64_t *inode,
-    enum asteriskd_file_kind *kind) {
-    (void)context;
-    struct stat status;
-    if (fstat(fd, &status) != 0) return -1;
-    *device = (uint64_t)status.st_dev;
-    *inode = (uint64_t)status.st_ino;
-    *kind = system_file_kind(status.st_mode);
-    return 0;
-}
-
-static int system_dup(void *context, int fd, int *out) {
-    (void)context;
-    *out = fcntl(fd, F_DUPFD_CLOEXEC, 0);
-    return *out >= 0 ? 0 : -1;
-}
-
-static int system_openat(
-    void *context,
-    int directory_fd,
-    const char *name,
-    uint32_t flags,
-    uint32_t mode,
-    int *out) {
-    (void)context;
-    int system_flags = 0;
-    if ((flags & ASTERISKD_STATE_OPEN_WRITE) != 0U) system_flags |= O_WRONLY;
-    else system_flags |= O_RDONLY;
-    if ((flags & ASTERISKD_STATE_OPEN_CREATE) != 0U) system_flags |= O_CREAT;
-    if ((flags & ASTERISKD_STATE_OPEN_EXCLUSIVE) != 0U) system_flags |= O_EXCL;
-    if ((flags & ASTERISKD_STATE_OPEN_NOFOLLOW) != 0U) system_flags |= O_NOFOLLOW;
-    if ((flags & ASTERISKD_STATE_OPEN_CLOEXEC) != 0U) system_flags |= O_CLOEXEC;
-    if ((flags & ASTERISKD_STATE_OPEN_NONBLOCK) != 0U) system_flags |= O_NONBLOCK;
-    if ((flags & ASTERISKD_STATE_OPEN_TRUNCATE) != 0U) system_flags |= O_TRUNC;
-    *out = openat(directory_fd, name, system_flags, (mode_t)mode);
-    return *out >= 0 ? 0 : -1;
-}
-
-static ptrdiff_t system_read(void *context, int fd, void *bytes, size_t length) {
-    (void)context;
-    return (ptrdiff_t)read(fd, bytes, length);
-}
-
-static ptrdiff_t system_write(void *context, int fd, const void *bytes, size_t length) {
-    (void)context;
-    return (ptrdiff_t)write(fd, bytes, length);
-}
-
-static int system_close(void *context, int fd) {
-    (void)context;
-    return close(fd);
-}
-
-static const struct asteriskd_state_file_backend system_state_backend = {
-    .fstat_fd = system_fstat,
-    .dup_cloexec = system_dup,
-    .openat_fd = system_openat,
-    .read_fd = system_read,
-    .write_fd = system_write,
-    .close_fd = system_close,
-};
 #endif
-
-static bool file_backend_complete(const struct asteriskd_state_file_backend *backend) {
-    return backend != NULL && backend->fstat_fd != NULL && backend->dup_cloexec != NULL &&
-        backend->openat_fd != NULL && backend->read_fd != NULL && backend->write_fd != NULL &&
-        backend->close_fd != NULL;
-}
-
-static int state_store_init_with_backend(
-    struct asteriskd_state_store *store,
-    int runtime_directory_fd,
-    uint64_t expected_device,
-    uint64_t expected_inode,
-    const char *file_name,
-    const struct asteriskd_state_file_backend *backend,
-    void *context,
-    char *error,
-    size_t error_size) {
-    if (store != NULL) {
-        memset(store, 0, sizeof(*store));
-        store->directory_fd = -1;
-    }
-    if (store == NULL || runtime_directory_fd < 0 || expected_inode == 0U ||
-        file_name == NULL || file_name[0] == '\0' || strchr(file_name, '/') != NULL ||
-        strcmp(file_name, ".") == 0 || strcmp(file_name, "..") == 0 ||
-        strnlen(file_name, sizeof(store->file_name)) >= sizeof(store->file_name) ||
-        !file_backend_complete(backend)) {
-        asteriskd_error_format(error, error_size, "invalid state store arguments");
-        return ASTERISKD_STATE_INVALID;
-    }
-    uint64_t source_device, source_inode;
-    enum asteriskd_file_kind source_kind;
-    if (backend->fstat_fd(context, runtime_directory_fd, &source_device, &source_inode, &source_kind) != 0) {
-        asteriskd_error_format(error, error_size, "state directory stat failed");
-        return ASTERISKD_STATE_IO;
-    }
-    if (source_kind != ASTERISKD_FILE_DIRECTORY || source_device != expected_device ||
-        source_inode != expected_inode) {
-        asteriskd_error_format(error, error_size, "state directory identity mismatch");
-        return ASTERISKD_STATE_INVALID;
-    }
-    int duplicate = -1;
-    int duplicate_result = backend->dup_cloexec(context, runtime_directory_fd, &duplicate);
-    if (duplicate_result != 0 || duplicate < 0) {
-        if (duplicate >= 0) (void)backend->close_fd(context, duplicate);
-        asteriskd_error_format(error, error_size, "state directory duplicate failed");
-        return ASTERISKD_STATE_IO;
-    }
-    uint64_t duplicate_device, duplicate_inode;
-    enum asteriskd_file_kind duplicate_kind;
-    if (backend->fstat_fd(context, duplicate, &duplicate_device, &duplicate_inode, &duplicate_kind) != 0) {
-        (void)backend->close_fd(context, duplicate);
-        asteriskd_error_format(error, error_size, "duplicated state directory stat failed");
-        return ASTERISKD_STATE_IO;
-    }
-    if (duplicate_kind != ASTERISKD_FILE_DIRECTORY || duplicate_device != source_device ||
-        duplicate_inode != source_inode) {
-        (void)backend->close_fd(context, duplicate);
-        asteriskd_error_format(error, error_size, "duplicated state directory identity mismatch");
-        return ASTERISKD_STATE_INVALID;
-    }
-    store->directory_fd = duplicate;
-    memcpy(store->file_name, file_name, strlen(file_name) + 1U);
-    store->directory_fd_owned = true;
-    store->directory_device = source_device;
-    store->directory_inode = source_inode;
-    store->backend = backend;
-    store->backend_context = context;
-    store->initialized = true;
-    asteriskd_error_format(error, error_size, "ok");
-    return ASTERISKD_STATE_OK;
-}
 
 int asteriskd_state_store_init(
     struct asteriskd_state_store *store,
     const char *path,
     char *error,
     size_t error_size) {
-#ifdef _WIN32
-    if (store != NULL) {
-        memset(store, 0, sizeof(*store));
-        store->directory_fd = -1;
-    }
-    (void)path;
-    asteriskd_error_format(error, error_size, "real state store requires Linux; use injected host backend");
-    return ASTERISKD_STATE_IO;
-#else
     if (store == NULL) return ASTERISKD_STATE_INVALID;
     memset(store, 0, sizeof(*store));
-    store->directory_fd = -1;
-    struct asteriskd_runtime_directory directory;
-    if (asteriskd_runtime_directory_open(path, &directory, error, error_size) != 0) {
+    if (asteriskd_runtime_directory_open(path, &store->directory, error, error_size) != 0) {
         return ASTERISKD_STATE_IO;
     }
-    int result = state_store_init_with_backend(
-        store, directory.fd, directory.device, directory.inode, strrchr(path, '/') + 1,
-        &system_state_backend, NULL, error, error_size);
-    asteriskd_runtime_directory_release(&directory);
-    return result;
-#endif
+    const char *name = strrchr(path, '/');
+    if (name == NULL || store->directory.inode == 0U ||
+        strcmp(name + 1, ".") == 0 || strcmp(name + 1, "..") == 0 ||
+        asteriskd_copy_string(store->file_name, sizeof(store->file_name), name + 1) != 0) {
+        asteriskd_state_store_close(store);
+        asteriskd_error_format(error, error_size, "invalid state store arguments");
+        return ASTERISKD_STATE_INVALID;
+    }
+    asteriskd_error_format(error, error_size, "ok");
+    return ASTERISKD_STATE_OK;
 }
 
 void asteriskd_state_store_close(struct asteriskd_state_store *store) {
-    if (store == NULL) return;
-    if (store->directory_fd_owned && store->directory_fd >= 0 && store->backend != NULL &&
-        store->backend->close_fd != NULL) {
-        (void)store->backend->close_fd(store->backend_context, store->directory_fd);
-    }
-    memset(store, 0, sizeof(*store));
-    store->directory_fd = -1;
+    if (store != NULL) asteriskd_runtime_directory_release(&store->directory);
 }
 
-static int verify_store_directory(struct asteriskd_state_store *store) {
-    if (store == NULL || !store->initialized || !store->directory_fd_owned ||
-        store->directory_fd < 0 || !file_backend_complete(store->backend)) return ASTERISKD_STATE_INVALID;
-    uint64_t device, inode;
-    enum asteriskd_file_kind kind;
-    if (store->backend->fstat_fd(
-            store->backend_context, store->directory_fd, &device, &inode, &kind) != 0) {
-        return ASTERISKD_STATE_IO;
-    }
-    return kind == ASTERISKD_FILE_DIRECTORY && device == store->directory_device &&
-        inode == store->directory_inode ? ASTERISKD_STATE_OK : ASTERISKD_STATE_INVALID;
-}
-
-static int write_all(
-    struct asteriskd_state_store *store,
-    int fd,
-    const char *bytes,
-    size_t length) {
+#ifndef _WIN32
+static int write_all(int fd, const char *bytes, size_t length) {
     size_t offset = 0U;
     while (offset < length) {
-        ptrdiff_t count = store->backend->write_fd(
-            store->backend_context, fd, bytes + offset, length - offset);
-        if (count < 0) {
-            if (errno == EINTR) continue;
-            return ASTERISKD_STATE_IO;
-        }
-        if (count == 0 || (size_t)count > length - offset) return ASTERISKD_STATE_IO;
+        ssize_t count = write(fd, bytes + offset, length - offset);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return ASTERISKD_STATE_IO;
         offset += (size_t)count;
     }
     return ASTERISKD_STATE_OK;
 }
+#endif
 
 int asteriskd_state_store_save(
     struct asteriskd_state_store *store,
     const struct asteriskd_state_document *state,
     char *error,
     size_t error_size) {
-    if (store == NULL || !store->initialized) return ASTERISKD_STATE_INVALID;
+    if (store == NULL || !store->directory.owned) return ASTERISKD_STATE_INVALID;
     char *json = NULL;
     size_t length = 0U;
     int result = state_serialize(state, &json, &length, error, error_size);
     if (result != ASTERISKD_STATE_OK) return result;
-    result = verify_store_directory(store);
-    if (result != ASTERISKD_STATE_OK) {
-        free(json);
-        return result;
+#ifndef _WIN32
+    result = verify_store_directory(&store->directory);
+    if (result == ASTERISKD_STATE_OK) {
+        int fd = openat(store->directory.fd, store->file_name, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            free(json);
+            asteriskd_error_format(error, error_size, "open state failed");
+            return ASTERISKD_STATE_IO;
+        }
+        struct stat info;
+        result = fstat(fd, &info) == 0 && S_ISREG(info.st_mode)
+            ? write_all(fd, json, length) : ASTERISKD_STATE_IO;
+        if (close(fd) != 0) result = ASTERISKD_STATE_IO;
     }
-    int fd = -1;
-    uint32_t flags = ASTERISKD_STATE_OPEN_WRITE | ASTERISKD_STATE_OPEN_CREATE |
-        ASTERISKD_STATE_OPEN_TRUNCATE | ASTERISKD_STATE_OPEN_CLOEXEC;
-    if (store->backend->openat_fd(
-            store->backend_context, store->directory_fd, store->file_name,
-            flags, 0600U, &fd) != 0 || fd < 0) {
-        if (fd >= 0) (void)store->backend->close_fd(store->backend_context, fd);
-        free(json);
-        asteriskd_error_format(error, error_size, "open state failed");
-        return ASTERISKD_STATE_IO;
-    }
-    uint64_t device, inode;
-    enum asteriskd_file_kind kind;
-    if (store->backend->fstat_fd(
-            store->backend_context, fd, &device, &inode, &kind) != 0 ||
-        kind != ASTERISKD_FILE_REGULAR) {
-        result = ASTERISKD_STATE_IO;
-    } else {
-        result = write_all(store, fd, json, length);
-    }
-    if (store->backend->close_fd(store->backend_context, fd) != 0 && result == ASTERISKD_STATE_OK) {
-        result = ASTERISKD_STATE_IO;
-    }
+#else
+    result = ASTERISKD_STATE_IO;
+#endif
     free(json);
     asteriskd_error_format(error, error_size, result == ASTERISKD_STATE_OK ? "ok" : "state save failed");
     return result;

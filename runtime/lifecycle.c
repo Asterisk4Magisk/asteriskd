@@ -1,7 +1,7 @@
 // Copyright 2026, Asterisk4Magisk contributors
 // SPDX-License-Identifier: GPL-3.0
 
-#include "asteriskd.h"
+#include "runtime/lifecycle.h"
 
 #include <string.h>
 
@@ -65,7 +65,6 @@ static int call_effect(
     const char *stage,
     int (*callback)(void *)) {
     if (stop_requested(lifecycle)) return stop_at(lifecycle, stage);
-    effect->attempted = true;
     effect->cleanup_required = true;
     int result = callback(lifecycle->backend_context);
     if (result == 0) effect->succeeded = true;
@@ -117,9 +116,6 @@ static void lifecycle_init(struct asteriskd_lifecycle *lifecycle) {
         atomic_init(&lifecycle->stop_was_requested, false);
         atomic_init(&lifecycle->terminal_latch_locked, false);
         atomic_init(&lifecycle->terminal_reason, ASTERISKD_LIFECYCLE_REASON_NONE);
-        atomic_init(&lifecycle->has_child_exit_status, false);
-        atomic_init(&lifecycle->child_exit_role, ASTERISKD_CHILD_CORE);
-        atomic_init(&lifecycle->child_exit_status, 0);
         lifecycle->initialized = true;
     }
 }
@@ -150,12 +146,10 @@ int asteriskd_lifecycle_stop(struct asteriskd_lifecycle *lifecycle) {
     if (backend->restore_best_effort != NULL) {
         (void)backend->restore_best_effort(context);
     }
-    try_inverse(lifecycle, &lifecycle->acquire, backend->release);
     lifecycle->starting = false;
     bool remains = lifecycle->traffic_may_be_active || lifecycle->rules.cleanup_required ||
         lifecycle->network.cleanup_required || lifecycle->matcher.cleanup_required ||
-        lifecycle->helper.cleanup_required || lifecycle->core.cleanup_required ||
-        lifecycle->acquire.cleanup_required;
+        lifecycle->helper.cleanup_required || lifecycle->core.cleanup_required;
     lifecycle->stopped = !remains;
     return remains ? ASTERISKD_LIFECYCLE_STOP_FAILED : 0;
 }
@@ -209,12 +203,12 @@ int asteriskd_lifecycle_resume(struct asteriskd_lifecycle *lifecycle) {
 static bool backend_is_complete(
     const struct asteriskd_lifecycle_backend *backend,
     const struct asteriskd_lifecycle_options *options) {
-    if (backend->acquire == NULL || backend->start_core == NULL ||
+    if (backend->prepare == NULL || backend->start_core == NULL ||
         backend->wait_core == NULL || backend->set_children_paused == NULL ||
         backend->open_network == NULL || backend->apply_rules == NULL || backend->verify == NULL ||
         backend->quiesce_traffic == NULL || backend->remove_rules == NULL ||
         backend->close_network == NULL || backend->stop_core == NULL ||
-        backend->restore_best_effort == NULL || backend->release == NULL) return false;
+        backend->restore_best_effort == NULL) return false;
     if (options->requires_platform_capability && backend->ensure_platform_capability == NULL) return false;
     if (options->has_helper &&
         (backend->start_helper == NULL || backend->wait_helper == NULL || backend->stop_helper == NULL)) return false;
@@ -235,25 +229,13 @@ int asteriskd_lifecycle_start(
     lifecycle->backend_context = context;
     lifecycle->options = *options;
     lifecycle->starting = true;
-    int result = call_effect(lifecycle, &lifecycle->acquire, "acquire", backend->acquire);
+    int result = call_observer(lifecycle, "prepare", backend->prepare);
     if (result == 0 && options->core_managed_traffic) lifecycle->traffic_may_be_active = true;
     if (result == 0) result = call_effect(lifecycle, &lifecycle->core, "start_core", backend->start_core);
     if (result == 0) result = call_observer(lifecycle, "wait_core", backend->wait_core);
     if (result == 0 && options->requires_platform_capability) {
-        if (stop_requested(lifecycle)) {
-            result = stop_at(lifecycle, "ensure_platform_capability");
-        } else {
-            lifecycle->platform_capability.attempted = true;
-            result = backend->ensure_platform_capability(context);
-            lifecycle->platform_capability.succeeded = result == 0;
-            lifecycle->platform_capability.partial = result == ASTERISKD_LIFECYCLE_PARTIAL_FAILURE;
-            if (result != 0) {
-                lifecycle->failure_stage = "ensure_platform_capability";
-                set_first_reason(lifecycle, ASTERISKD_LIFECYCLE_REASON_START_FAILED);
-            } else if (stop_requested(lifecycle)) {
-                result = stop_at(lifecycle, "ensure_platform_capability");
-            }
-        }
+        result = call_observer(lifecycle, "ensure_platform_capability",
+            backend->ensure_platform_capability);
     }
     if (result == 0 && options->has_helper) {
         result = call_effect(lifecycle, &lifecycle->helper, "start_helper", backend->start_helper);
@@ -295,23 +277,13 @@ int asteriskd_lifecycle_request_stop(
 
 int asteriskd_lifecycle_on_child_exit(
     struct asteriskd_lifecycle *lifecycle,
-    enum asteriskd_child_role role,
-    int status) {
+    enum asteriskd_child_role role) {
     if (lifecycle == NULL || !lifecycle->initialized ||
         (role != ASTERISKD_CHILD_CORE && role != ASTERISKD_CHILD_HELPER)) {
         return ASTERISKD_CONFIG_INVALID;
     }
     if (role == ASTERISKD_CHILD_HELPER && !lifecycle->options.has_helper) return 0;
-    terminal_latch_lock(lifecycle);
-    if (!atomic_load_explicit(&lifecycle->has_child_exit_status, memory_order_relaxed)) {
-        atomic_store_explicit(&lifecycle->child_exit_role, role, memory_order_relaxed);
-        atomic_store_explicit(&lifecycle->child_exit_status, status, memory_order_relaxed);
-        atomic_store_explicit(&lifecycle->has_child_exit_status, true, memory_order_release);
-    }
-    set_first_reason_locked(
-        lifecycle,
-        role == ASTERISKD_CHILD_CORE ? ASTERISKD_LIFECYCLE_REASON_CORE_EXITED : ASTERISKD_LIFECYCLE_REASON_HELPER_EXITED);
-    atomic_store_explicit(&lifecycle->stop_was_requested, true, memory_order_release);
-    terminal_latch_unlock(lifecycle);
+    latch_stop_reason(lifecycle, role == ASTERISKD_CHILD_CORE
+        ? ASTERISKD_LIFECYCLE_REASON_CORE_EXITED : ASTERISKD_LIFECYCLE_REASON_HELPER_EXITED);
     return role == ASTERISKD_CHILD_CORE ? ASTERISKD_LIFECYCLE_CORE_EXITED : ASTERISKD_LIFECYCLE_HELPER_EXITED;
 }

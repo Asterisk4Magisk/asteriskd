@@ -4,7 +4,7 @@
 #ifndef ASTERISKD_NETWORK_NETD_H
 #define ASTERISKD_NETWORK_NETD_H
 
-#include "asteriskd.h"
+#include "network/network.h"
 
 /* netd RouteController table numbering and Fwmark layout. */
 #define ASTERISKD_NETD_DEFAULT_PRIORITY 31000U

@@ -19,7 +19,7 @@ with the source root on the include path (`-I<root>`).
 
 | Path | Responsibility |
 | --- | --- |
-| `asteriskd.c`, `asteriskd.h` | CLI entry point; the shared module interface |
+| `asteriskd.c`, `asteriskd.h` | CLI entry point, common constants and utilities |
 | `runtime/` | `control.c` control protocol, socket server and CLI client; `runtime.c` platform-neutral reactor, lifecycle driver and event publication; `lifecycle.c` start, stop and pause sequencing of the core, helper and matcher |
 | `core/` | Configuration parsing, JSON, structured log, state telemetry, error/string/text helpers, platform capabilities, the Linux system backends |
 | `process/` | Core, helper and matcher process specs, child setup, readiness and stop coordination |
@@ -30,12 +30,11 @@ with the source root on the include path (`-I<root>`).
 | `supervisor/` | Linux supervisor: reactor backend, children, cleanup (`supervisor.c`); root actions and `iptables-restore --noflush` batches (`supervisor_action.c`); rtnetlink rules/routes and the tethering offload probe (`supervisor_rtnl.c`); UID-scoped IPv6 fallback (`supervisor_ipv6.c`); iptables rendering and snapshots (`supervisor_xtables.c`); TC (`supervisor_tc.c`); routes, BPF pins and sysctl (`supervisor_rules.c`); matcher/helper start, network open and hotspot offload (`supervisor_network.c`); owned-resource reconciliation (`supervisor_reconcile.c`); DNS enhancement transitions (`supervisor_dns.c`) |
 | `shared/` | Contracts kept byte-identical with bpf2socks |
 
-`asteriskd.h` is the shared module interface. `supervisor/supervisor.h` is private
-to the runtime and supervisor modules. Every project include names its header from
-the source root, for example `#include "supervisor/supervisor.h"`. Non-static
-functions use the `asteriskd_<module>_` prefix; file-local helpers carry the module
-name without it (`control_`, `config_`), and those in supervisor modules use
-`system_`. `.clang-format` records the formatting baseline.
+Each module owns its public declarations. Include headers from the source root,
+for example `#include "runtime/control.h"`. Shared names and supported combinations
+live in `core/model.c`. The supervisor keeps its system-specific types in
+`supervisor/supervisor.h`. File-local functions in that module use the `system_`
+prefix. The formatting baseline is in `.clang-format`.
 
 ## CLI
 
@@ -50,7 +49,7 @@ asteriskd watch
 ```
 
 All commands require effective UID 0. `status`, `stop`, and `shutdown` write
-exactly one protocol-v1 JSON response line. `stop` ends the active service
+exactly one protocol-v2 JSON response line. `stop` ends the active service
 cycle while keeping the supervisor available for configured service actions;
 `shutdown` also exits the supervisor after the active service has stopped.
 `start` launches the supervisor and immediately starts a service cycle;
@@ -101,7 +100,7 @@ logs (`tun2socks.log`) are placed beside the configured supervisor `logPath`.
 
 The only endpoint is the Linux abstract Unix-domain socket
 `@asteriskd.control`. Peer credentials must report UID 0. The protocol is
-newline-delimited UTF-8 JSON, version 1, with closed request/response/event
+newline-delimited UTF-8 JSON, version 2, with closed request/response/event
 objects. Each connection sends one request. Limits are enforced for request
 size, client count, per-client output, incomplete-input timeout, and stalled
 watch output.
@@ -174,13 +173,13 @@ core so it can withdraw its own network state. Explicit
 stop and shutdown follow the normal teardown path. Probes and rule updates
 may run together after resume. Messages may be delayed.
 
-## Configuration v7
+## Configuration v8
 
-The configuration is strict UTF-8 JSON (`schemaVersion: 7`) with a maximum size
+The configuration is strict UTF-8 JSON (`schemaVersion: 8`) with a maximum size
 of 8 MiB. Every object is closed: unknown, duplicate, or missing keys are
 invalid, including keys whose value is nullable. The top-level object also
-accepts optional `statsApi` and `deepSleep` members. Older configurations
-remain valid. Other schema versions are rejected. Validation completes before the logger, state, socket, child, or
+accepts optional `statsApi` and `deepSleep` members. Other schema versions
+are rejected. Validation completes before the logger, state, socket, child, or
 external network effects are created.
 
 Top-level sections are:
@@ -188,7 +187,9 @@ Top-level sections are:
 - `schemaVersion`, `owner`, `coreType`, and `mode`;
 - `paths` for the core executable/config, working directory, state, and log;
 - `core` for the readiness timeout and optional Mihomo AGE secret;
-- `modeOptions` for the tproxy port or TUN name;
+- `modeOptions` with `transparentPort` for TPROXY, `tunnelName` for TUN, and
+  `commandApiPort` (1–65535) for BOX eBPF. All three keys are required.
+  Use `null` for every field that does not apply to the selected mode.
 - `network` for IPv6 intent, DNS/fake-DNS, interface selectors, private CIDRs,
   UID policy, and inline canonical direct CIDRs; `hotspotInterfaces` entries
   are exact names such as `ap0` or prefix selectors ending in `+` such as
@@ -203,9 +204,7 @@ Top-level sections are:
   `-d 127.0.0.1 -p tcp --dport <port> -m owner --uid-owner <uid> -j RETURN`
   followed by `-d 127.0.0.1 -p tcp --dport <port> -j REJECT
   --reject-with icmp-port-unreachable`. Omitted or `null` keeps the guard off;
-  core-managed BOX/META modes must not set it. Schema version stays 7: a newer
-  supervisor accepts old configurations, while an older supervisor rejects the
-  unknown key.
+  core-managed BOX/META modes must not set it.
 - nullable `runtimeEventReceiver`, an Android component `<package>/<class>`
   (1-255 bytes; package `[A-Za-z0-9_.]`, class `[A-Za-z0-9_.$]`, exactly one
   `/`). On running, paused, stopped and failed events the supervisor runs
@@ -263,30 +262,29 @@ that mount it at `/dev/cg2_bpf` instead of `/sys/fs/cgroup` use that mount.
 ## Lifecycle, admission, and cleanup
 
 The abstract control listener is acquired before any ROOT resource operation.
-Each service cycle then reconciles the fixed Asterisk-owned catalog: hooks,
-private chains, policy rules/routes, TC filters, and the shared
-`/sys/fs/bpf/asterisk` namespace are removed in dependency order and the final
-absence is verified. Admission fails closed when a fixed name is occupied by a
-foreign object or absence cannot be proved. The catalog is independent of the
-current owner, mode, IPv6 setting, matcher setting, saved phase, and saved
-configuration. Old per-application names are intentionally ignored.
+The supervisor then reconciles the fixed Asterisk-owned catalog in dependency
+order, including hooks, private chains, policy rules and routes, TC filters and
+the shared `/sys/fs/bpf/asterisk` namespace. If a cleanup phase or the final
+absence check fails, the supervisor logs a warning and continues startup.
+The catalog is independent of the current owner, mode, IPv6 and matcher settings,
+and any saved phase or configuration. Old per-application names are ignored.
 
 Readiness is adapter-specific and requires a live child. TPROXY waits for
 the configured TCP port; TUN2SOCKS and bpf2socks wait for the core SOCKS
-port, and the bpf2socks helper waits for its bridge port. Port checks
-search for the four-digit hexadecimal port
+port, and the bpf2socks helper waits for its bridge port. BOX `ebpf` waits
+for the Command API port. Port checks search for the four-digit hexadecimal port
 marker in /proc/<child-pid>/net/tcp6, then tcp. They do not filter TCP state
 or local versus remote ports, and read failures remain pending until timeout.
 Readiness is probed immediately and then at 20 ms intervals until the deadline.
 Other reactor events do not repeat the probe. Stop and child exit still interrupt the wait.
 Socket ownership and process-group file descriptors are not inspected. Native TUN
-and the HEV helper wait for the named interface. BOX `ebpf` requires the core
-to survive a fixed 1000 ms window and does not wait for a shared interface.
+and the HEV helper wait for the named interface.
 Identity checks used to protect process-group termination remain separate.
 
-The state file is telemetry only. It is replaced through a temp file, file
-fsync, rename, and parent-directory fsync; startup never loads it to decide what
-to clean or restore. Current-cycle sysctl and tether/dnsmasq original values are
+The state file is telemetry only. The supervisor truncates and writes it in
+place relative to a verified directory descriptor. Readers may see an incomplete
+write. Startup never loads it to decide what to clean or restore.
+Current-cycle sysctl and tether/dnsmasq original values are
 kept only in supervisor memory and are restored best-effort on graceful cleanup.
 A crash or `SIGKILL` deliberately leaves those shared values untouched for the
 operator or a later normal service action to handle.
@@ -409,10 +407,13 @@ hotspot DNS policy remain in effect. Disabling system IPv6 also disables IPv6
 DNS transport on guarded data networks; this differs from disabling ordinary
 IPv6 proxying.
 
-Startup and resume verify consumers, installed rules, and the module
-PREPARE/ACTIVATE exchange. They do not send synthetic DNS queries or inject
-probe answers into core configurations. A changed network snapshot is drained
-and prepared again within a bounded startup window. The legacy mode is unchanged.
+Startup and resume require capability revision 7 with network discovery, DNS
+route export and release-progress events. A draining RELEASE waits for
+NETWORK_CHANGED before retrying. Startup and resume also verify consumers,
+installed rules and the module PREPARE/ACTIVATE exchange. They do not send
+synthetic DNS queries or inject probe answers into core configurations.
+A changed network snapshot is drained and prepared again within a bounded
+startup window.
 
 ## Verification and device boundary
 

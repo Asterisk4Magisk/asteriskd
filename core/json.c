@@ -1,7 +1,7 @@
 // Copyright 2026, Asterisk4Magisk contributors
 // SPDX-License-Identifier: GPL-3.0
 
-#include "asteriskd.h"
+#include "core/config.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -208,7 +208,6 @@ int asteriskd_json_parse(
         return ASTERISKD_CONFIG_INVALID;
     }
     document->source = source;
-    document->source_length = length;
     size_t capacity = length + 1U;
     if (capacity > ASTERISKD_JSON_MAX_TOKENS) capacity = ASTERISKD_JSON_MAX_TOKENS;
     if (capacity > SIZE_MAX / sizeof(*document->tokens)) {

@@ -5,7 +5,8 @@
 #define _GNU_SOURCE
 #endif
 
-#include "asteriskd.h"
+#include "core/log.h"
+#include "runtime/control.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -37,24 +38,7 @@ static const char *const control_event_names[] = {
     "starting", "running", "rules-changed", "stopping", "stopped", "core-exited",
     "helper-failed", "failed", "paused",
 };
-static const char *const control_phase_names[] = {
-    "validating", "acquiring", "starting", "applying-rules",
-    "running", "stopping", "stopped", "failed", "paused",
-};
-static const char *const control_owner_names[] = {"asteriskng", "asteriskbox", "asteriskmeta"};
-static const char *const control_core_names[] = {"xray", "sing-box", "mihomo"};
-static const char *const control_mode_names[] = {"tproxy", "tun", "tun2socks", "bpf2socks", "ebpf"};
 static const char *const control_helper_names[] = {NULL, "hev-socks5-tunnel", "bpf2socks"};
-static const char *const control_component_names[] = {
-    "runtime", "core", "helper", "matcher", "rules", "network", "state", "log", "control",
-};
-static const char *const control_failure_names[] = {
-    "start_failed", "readiness_timeout", "child_exited", "state_invalid", "state_incompatible",
-    "resource_collision", "io_error", "stop_failed", "internal_error",
-};
-static const char *const control_category_names[] = {
-    "tproxy", "routing", "dns", "fake-dns", "local-bypass", "hotspot", "tc", "bpf", "ipv6-guard",
-};
 static const unsigned char control_abstract_name[] = "\0asteriskd.control";
 
 static uint64_t control_deadline_after(uint64_t, uint64_t);
@@ -66,88 +50,11 @@ struct control_builder {
     bool failed;
 };
 
-static bool control_listener_backend_complete(
-    const struct asteriskd_control_listener_backend *backend) {
-    return backend != NULL && backend->open_stream != NULL &&
-        backend->bind_abstract != NULL && backend->listen_socket != NULL &&
-        backend->close_fd != NULL;
-}
-
-static enum asteriskd_control_listener_result control_listener_open_with_backend(
-    int *out,
-    const struct asteriskd_control_listener_backend *backend,
-    void *context) {
-    if (out != NULL) *out = -1;
-    if (out == NULL || !control_listener_backend_complete(backend)) {
-        return ASTERISKD_CONTROL_LISTENER_ERROR;
-    }
-    int fd = -1;
-    if (backend->open_stream(context, &fd) != 0 || fd < 0) {
-        if (fd >= 0) (void)backend->close_fd(context, fd);
-        return ASTERISKD_CONTROL_LISTENER_ERROR;
-    }
-    enum asteriskd_control_listener_result bound = backend->bind_abstract(
-        context, fd, control_abstract_name, sizeof(control_abstract_name) - 1U);
-    if (bound != ASTERISKD_CONTROL_LISTENER_OK) {
-        (void)backend->close_fd(context, fd);
-        return bound == ASTERISKD_CONTROL_LISTENER_IN_USE
-            ? ASTERISKD_CONTROL_LISTENER_IN_USE
-            : ASTERISKD_CONTROL_LISTENER_ERROR;
-    }
-    if (backend->listen_socket(
-            context, fd, (int)ASTERISKD_CONTROL_MAX_CLIENTS) != 0) {
-        (void)backend->close_fd(context, fd);
-        return ASTERISKD_CONTROL_LISTENER_ERROR;
-    }
-    *out = fd;
-    return ASTERISKD_CONTROL_LISTENER_OK;
-}
-
 #if defined(__linux__) || defined(__ANDROID__)
-static int control_system_listener_open(void *context, int *fd) {
-    (void)context;
-    int result = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd != NULL) *fd = result;
-    return result < 0 ? -1 : 0;
-}
-
-static enum asteriskd_control_listener_result control_system_listener_bind(
-    void *context,
-    int fd,
-    const unsigned char *name,
-    size_t name_length) {
-    (void)context;
-    struct sockaddr_un address;
-    if (fd < 0 || name == NULL || name_length == 0U ||
-        name_length > sizeof(address.sun_path)) return ASTERISKD_CONTROL_LISTENER_ERROR;
-    memset(&address, 0, sizeof(address));
-    address.sun_family = AF_UNIX;
-    memcpy(address.sun_path, name, name_length);
-    socklen_t length = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + name_length);
-    if (bind(fd, (const struct sockaddr *)&address, length) == 0) {
-        return ASTERISKD_CONTROL_LISTENER_OK;
-    }
-    return errno == EADDRINUSE
-        ? ASTERISKD_CONTROL_LISTENER_IN_USE
-        : ASTERISKD_CONTROL_LISTENER_ERROR;
-}
-
-static int control_system_listener_listen(void *context, int fd, int backlog) {
-    (void)context;
-    return listen(fd, backlog);
-}
-
 static int control_system_close(void *context, int fd) {
     (void)context;
     return close(fd);
 }
-
-static const struct asteriskd_control_listener_backend control_system_listener_backend = {
-    .open_stream = control_system_listener_open,
-    .bind_abstract = control_system_listener_bind,
-    .listen_socket = control_system_listener_listen,
-    .close_fd = control_system_close,
-};
 
 static int control_system_accept(void *context, int listener, int *fd, uint32_t *uid) {
     (void)context;
@@ -215,8 +122,28 @@ static const struct asteriskd_control_transport_backend control_system_transport
 
 enum asteriskd_control_listener_result asteriskd_control_listener_open(int *out) {
 #if defined(__linux__) || defined(__ANDROID__)
-    return control_listener_open_with_backend(
-        out, &control_system_listener_backend, NULL);
+    if (out == NULL) return ASTERISKD_CONTROL_LISTENER_ERROR;
+    *out = -1;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return ASTERISKD_CONTROL_LISTENER_ERROR;
+
+    struct sockaddr_un address = {.sun_family = AF_UNIX};
+    const size_t length = sizeof(control_abstract_name) - 1U;
+    _Static_assert(sizeof(control_abstract_name) - 1U <= sizeof(address.sun_path), "control name too long");
+    memcpy(address.sun_path, control_abstract_name, length);
+    if (bind(fd, (const struct sockaddr *)&address,
+            (socklen_t)(offsetof(struct sockaddr_un, sun_path) + length)) != 0) {
+        int saved_errno = errno;
+        (void)close(fd);
+        return saved_errno == EADDRINUSE
+            ? ASTERISKD_CONTROL_LISTENER_IN_USE : ASTERISKD_CONTROL_LISTENER_ERROR;
+    }
+    if (listen(fd, (int)ASTERISKD_CONTROL_MAX_CLIENTS) != 0) {
+        (void)close(fd);
+        return ASTERISKD_CONTROL_LISTENER_ERROR;
+    }
+    *out = fd;
+    return ASTERISKD_CONTROL_LISTENER_OK;
 #else
     if (out != NULL) *out = -1;
     return ASTERISKD_CONTROL_LISTENER_ERROR;
@@ -444,25 +371,6 @@ static int control_builder_finish(struct control_builder *builder, size_t *out_l
     return 0;
 }
 
-static bool control_owner_core_valid(enum asteriskd_owner owner, enum asteriskd_core_type core) {
-    return (owner == ASTERISKD_OWNER_NG && core == ASTERISKD_CORE_XRAY) ||
-        (owner == ASTERISKD_OWNER_BOX && core == ASTERISKD_CORE_SING_BOX) ||
-        (owner == ASTERISKD_OWNER_META && core == ASTERISKD_CORE_MIHOMO);
-}
-
-static bool control_combination_valid(
-    enum asteriskd_owner owner,
-    enum asteriskd_core_type core,
-    enum asteriskd_mode mode) {
-    if (!control_owner_core_valid(owner, core) || mode < 0 || mode > ASTERISKD_MODE_EBPF) return false;
-    if (owner == ASTERISKD_OWNER_BOX) return true;
-    if (owner == ASTERISKD_OWNER_NG) {
-        return mode == ASTERISKD_MODE_TPROXY || mode == ASTERISKD_MODE_TUN2SOCKS ||
-            mode == ASTERISKD_MODE_BPF2SOCKS;
-    }
-    return mode != ASTERISKD_MODE_EBPF;
-}
-
 static enum asteriskd_helper_type control_helper_for_mode(enum asteriskd_mode mode) {
     if (mode == ASTERISKD_MODE_TUN2SOCKS) return ASTERISKD_HELPER_HEV_SOCKS5_TUNNEL;
     if (mode == ASTERISKD_MODE_BPF2SOCKS) return ASTERISKD_HELPER_BPF2SOCKS;
@@ -566,7 +474,7 @@ static bool control_snapshot_valid(const struct asteriskd_control_snapshot *snap
         snapshot->dns_enhancement.phase < ASTERISKD_DNS_PHASE_DISABLED ||
         memchr(snapshot->dns_enhancement.reason, 0, sizeof(snapshot->dns_enhancement.reason)) == NULL) return false;
     if (snapshot == NULL || snapshot->phase < 0 || snapshot->phase >= ASTERISKD_PHASE_COUNT ||
-        !control_combination_valid(snapshot->owner, snapshot->core_type, snapshot->mode) ||
+        !asteriskd_combination_supported(snapshot->owner, snapshot->core_type, snapshot->mode) ||
         snapshot->supervisor_pid <= 0 || (snapshot->has_core_pid ? snapshot->core_pid <= 0 : snapshot->core_pid != 0) ||
         snapshot->helper_type != control_helper_for_mode(snapshot->mode) ||
         (snapshot->has_helper_pid ? snapshot->helper_pid <= 0 : snapshot->helper_pid != 0) ||
@@ -716,9 +624,9 @@ static void control_encode_error(
         return;
     }
     control_builder_raw(builder, "{\"code\":");
-    control_builder_json_string(builder, control_failure_names[error->code]);
+    control_builder_json_string(builder, asteriskd_failure_names[error->code]);
     control_builder_raw(builder, ",\"component\":");
-    control_builder_json_string(builder, control_component_names[error->component]);
+    control_builder_json_string(builder, asteriskd_component_names[error->component]);
     control_builder_raw(builder, ",\"message\":");
     control_builder_json_bytes(builder, error->message, error->message_length);
     control_builder_raw(builder, ",\"exitCode\":");
@@ -734,13 +642,13 @@ static void control_encode_snapshot(
     struct control_builder *builder,
     const struct asteriskd_control_snapshot *snapshot) {
     control_builder_raw(builder, "{\"phase\":");
-    control_builder_json_string(builder, control_phase_names[snapshot->phase]);
+    control_builder_json_string(builder, asteriskd_phase_names[snapshot->phase]);
     control_builder_raw(builder, ",\"owner\":");
-    control_builder_json_string(builder, control_owner_names[snapshot->owner]);
+    control_builder_json_string(builder, asteriskd_owner_names[snapshot->owner]);
     control_builder_raw(builder, ",\"coreType\":");
-    control_builder_json_string(builder, control_core_names[snapshot->core_type]);
+    control_builder_json_string(builder, asteriskd_core_names[snapshot->core_type]);
     control_builder_raw(builder, ",\"mode\":");
-    control_builder_json_string(builder, control_mode_names[snapshot->mode]);
+    control_builder_json_string(builder, asteriskd_mode_names[snapshot->mode]);
     control_builder_format(builder, ",\"supervisorPid\":%d,\"corePid\":", snapshot->supervisor_pid);
     if (snapshot->has_core_pid) control_builder_format(builder, "%d", snapshot->core_pid);
     else control_builder_raw(builder, "null");
@@ -761,7 +669,7 @@ static void control_encode_snapshot(
     for (int category = 0; category < ASTERISKD_RULE_CATEGORY_COUNT; ++category) {
         if ((snapshot->rules.categories & ASTERISKD_RULE_CATEGORY_BIT(category)) == 0U) continue;
         if (!first) control_builder_raw(builder, ",");
-        control_builder_json_string(builder, control_category_names[category]);
+        control_builder_json_string(builder, asteriskd_category_names[category]);
         first = false;
     }
     control_builder_raw(builder, "]},\"network\":{\"ipv4Ready\":");
@@ -1227,9 +1135,9 @@ static int control_parse_error(
     int component;
     memset(error, 0, sizeof(*error));
     if (control_object_values(document, object, names, 5U, values) != 0 ||
-        control_parse_enum(document, values[0], control_failure_names,
+        control_parse_enum(document, values[0], asteriskd_failure_names,
             ASTERISKD_FAILURE_CODE_COUNT, &code) != 0 ||
-        control_parse_enum(document, values[1], control_component_names,
+        control_parse_enum(document, values[1], asteriskd_component_names,
             ASTERISKD_COMPONENT_COUNT, &component) != 0 ||
         control_decode_json_string_alloc(
             document, values[2], &error->message, &error->message_length) != 0 ||
@@ -1266,10 +1174,10 @@ static int control_parse_snapshot(
     int mode;
     memset(snapshot, 0, sizeof(*snapshot));
     if (control_object_values(document, object, names, 14U, values) != 0 ||
-        control_parse_enum(document, values[0], control_phase_names, ASTERISKD_PHASE_COUNT, &phase) != 0 ||
-        control_parse_enum(document, values[1], control_owner_names, 3U, &owner) != 0 ||
-        control_parse_enum(document, values[2], control_core_names, 3U, &core) != 0 ||
-        control_parse_enum(document, values[3], control_mode_names, 5U, &mode) != 0 ||
+        control_parse_enum(document, values[0], asteriskd_phase_names, ASTERISKD_PHASE_COUNT, &phase) != 0 ||
+        control_parse_enum(document, values[1], asteriskd_owner_names, ASTERISKD_OWNER_COUNT, &owner) != 0 ||
+        control_parse_enum(document, values[2], asteriskd_core_names, ASTERISKD_CORE_COUNT, &core) != 0 ||
+        control_parse_enum(document, values[3], asteriskd_mode_names, ASTERISKD_MODE_COUNT, &mode) != 0 ||
         control_parse_int(document, values[4], &snapshot->supervisor_pid) != 0 ||
         control_parse_nullable_int(document, values[5], &snapshot->has_core_pid, &snapshot->core_pid) != 0 ||
         control_parse_nullable_int(document, values[7], &snapshot->has_helper_pid, &snapshot->helper_pid) != 0 ||
@@ -1299,7 +1207,7 @@ static int control_parse_snapshot(
     for (size_t index = 0U; index < document->tokens[rule_values[2]].child_count; ++index) {
         size_t token = asteriskd_json_next_direct(document, rule_values[2], cursor);
         int category;
-        if (token == CONTROL_TOKEN_NONE || control_parse_enum(document, token, control_category_names,
+        if (token == CONTROL_TOKEN_NONE || control_parse_enum(document, token, asteriskd_category_names,
             ASTERISKD_RULE_CATEGORY_COUNT, &category) != 0 || category <= previous_category) return -1;
         snapshot->rules.categories |= ASTERISKD_RULE_CATEGORY_BIT(category);
         previous_category = category;

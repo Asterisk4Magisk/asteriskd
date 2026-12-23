@@ -1,4 +1,4 @@
-#include "asteriskd.h"
+#include "resources/resources.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -65,23 +65,22 @@ int asteriskd_b2s_pin_records_build(
     for (size_t index = 0U; index < plan->pin_count; ++index) {
         records[index].kind = ASTERISKD_RESOURCE_OPERATION_BPF_PIN;
         records[index].resource.bpf_pin.pin_id = plan->pins[index].pin_id;
-        records[index].resource.bpf_pin.original_presence = false;
     }
     *count = plan->pin_count;
     return 0;
 }
 
-static bool backend_valid(const struct asteriskd_bpf_program_backend *backend) {
-    return backend != NULL && backend->open_program != NULL && backend->program_info != NULL &&
-        backend->open_pinned_map != NULL && backend->map_info != NULL && backend->close != NULL;
+static bool backend_valid(const struct asteriskd_bpf_backend *backend) {
+    return backend != NULL && backend->open_pinned != NULL && backend->program_info != NULL &&
+        backend->map_info != NULL && backend->close != NULL;
 }
 
 static int verify_map_pin(
     const struct asteriskd_b2s_pin_expectation *pin,
-    const struct asteriskd_bpf_program_backend *backend, uint64_t *object_id) {
+    const struct asteriskd_bpf_backend *backend, uint64_t *object_id) {
     int fd = -1;
     int result = ASTERISKD_CONFIG_IO;
-    if (backend->open_pinned_map(backend->context, pin->path, &fd) != 0 || fd < 0) return result;
+    if (backend->open_pinned(backend->context, pin->path, &fd) != 0 || fd < 0) return result;
     struct asteriskd_bpf_map_info info;
     memset(&info, 0, sizeof(info));
     uint32_t key_size = pin->pin_id == ASTERISKD_PIN_BPF2SOCKS_LOCAL_ADDRESS_V4 ? 8U : 20U;
@@ -98,11 +97,11 @@ static int verify_map_pin(
 
 static int verify_program_pin(
     const struct asteriskd_b2s_pin_expectation *pin,
-    const struct asteriskd_bpf_program_backend *backend,
+    const struct asteriskd_bpf_backend *backend,
     uint64_t *object_id, unsigned char tag[ASTERISKD_BPF_PROGRAM_TAG_SIZE]) {
     int fd = -1;
     int result = ASTERISKD_CONFIG_IO;
-    if (backend->open_program(backend->context, pin->path, &fd) != 0 || fd < 0) return result;
+    if (backend->open_pinned(backend->context, pin->path, &fd) != 0 || fd < 0) return result;
     struct asteriskd_bpf_program_info info;
     memset(&info, 0, sizeof(info));
     if (backend->program_info(backend->context, fd, &info) == 0 && info.object_id != 0U &&
@@ -119,7 +118,7 @@ static int verify_program_pin(
 
 static int verify_pins(
     const struct asteriskd_config *config, const struct asteriskd_b2s_pin_plan *plan,
-    const struct asteriskd_bpf_program_backend *backend,
+    const struct asteriskd_bpf_backend *backend,
     const struct asteriskd_bpf_pin_ownership_backend *ownership,
     bool allow_absent, struct asteriskd_b2s_verification *verification,
     char *error, size_t error_capacity) {
@@ -165,7 +164,7 @@ static int verify_pins(
 
 int asteriskd_b2s_verify(
     const struct asteriskd_config *config, const struct asteriskd_b2s_pin_plan *plan,
-    const struct asteriskd_bpf_program_backend *backend,
+    const struct asteriskd_bpf_backend *backend,
     struct asteriskd_b2s_verification *verification, char *error, size_t error_capacity) {
     return verify_pins(config, plan, backend, NULL, false,
         verification, error, error_capacity);
@@ -173,7 +172,7 @@ int asteriskd_b2s_verify(
 
 int asteriskd_b2s_verify_residue(
     const struct asteriskd_config *config, const struct asteriskd_b2s_pin_plan *plan,
-    const struct asteriskd_bpf_program_backend *backend,
+    const struct asteriskd_bpf_backend *backend,
     const struct asteriskd_bpf_pin_ownership_backend *ownership,
     struct asteriskd_b2s_verification *verification, char *error, size_t error_capacity) {
     return verify_pins(config, plan, backend, ownership, true,

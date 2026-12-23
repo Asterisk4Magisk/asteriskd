@@ -1,54 +1,9 @@
 // Copyright 2026, Asterisk4Magisk contributors
 // SPDX-License-Identifier: GPL-3.0
 
-#include "asteriskd.h"
+#include "rules/rules.h"
 
 #include <string.h>
-
-static struct asteriskd_private_chain_group *add_group(
-    struct asteriskd_rule_transaction_plan *plan,
-    enum asteriskd_ip_family family,
-    enum asteriskd_ip_table table,
-    enum asteriskd_chain_id chain_id) {
-    if (plan->private_group_count >= ASTERISKD_RULE_TRANSACTION_MAX_GROUPS) return NULL;
-    struct asteriskd_private_chain_group *group =
-        &plan->private_groups[plan->private_group_count++];
-    memset(group, 0, sizeof(*group));
-    group->family = family;
-    group->table = table;
-    group->chain_id = chain_id;
-    group->operation.kind = ASTERISKD_RESOURCE_OPERATION_IPTABLES_CHAIN;
-    group->operation.resource.iptables_chain.family = family;
-    group->operation.resource.iptables_chain.table = table;
-    group->operation.resource.iptables_chain.chain_id = chain_id;
-    return group;
-}
-
-static int add_name(struct asteriskd_private_chain_group *group, const char *name) {
-    if (group == NULL || group->name_count >= ASTERISKD_RULE_TRANSACTION_MAX_NAMES) {
-        return ASTERISKD_CONFIG_INVALID;
-    }
-    return asteriskd_copy_string(group->names[group->name_count++], ASTERISKD_MAX_CHAIN_NAME, name);
-}
-
-static struct asteriskd_traffic_hook_group *add_hook_group(
-    struct asteriskd_rule_transaction_plan *plan,
-    enum asteriskd_ip_family family,
-    enum asteriskd_ip_table table) {
-    if (plan->hook_group_count >= ASTERISKD_RULE_TRANSACTION_MAX_GROUPS) return NULL;
-    struct asteriskd_traffic_hook_group *group = &plan->hook_groups[plan->hook_group_count++];
-    memset(group, 0, sizeof(*group));
-    group->family = family;
-    group->table = table;
-    group->chain_id = ASTERISKD_CHAIN_ROUTING;
-    group->rule_id = ASTERISKD_RULE_ROUTING_ENTRY;
-    group->operation.kind = ASTERISKD_RESOURCE_OPERATION_IPTABLES_RULE;
-    group->operation.resource.iptables_rule.family = family;
-    group->operation.resource.iptables_rule.table = table;
-    group->operation.resource.iptables_rule.chain_id = ASTERISKD_CHAIN_ROUTING;
-    group->operation.resource.iptables_rule.rule_id = ASTERISKD_RULE_ROUTING_ENTRY;
-    return group;
-}
 
 static int add_family(
     struct asteriskd_rule_transaction_plan *plan,
@@ -60,23 +15,23 @@ static int add_family(
     const char *local_end,
     const char *tunnel,
     bool dns_only, bool dns_uid) {
-    struct asteriskd_private_chain_group *local = add_group(plan, family,
+    struct asteriskd_private_chain_group *local = asteriskd_rules_add_private_group(plan, family,
         ASTERISKD_IP_TABLE_MANGLE, ASTERISKD_CHAIN_LOCAL_BYPASS);
-    struct asteriskd_private_chain_group *mangle = add_group(plan, family,
+    struct asteriskd_private_chain_group *mangle = asteriskd_rules_add_private_group(plan, family,
         ASTERISKD_IP_TABLE_MANGLE, ASTERISKD_CHAIN_ROUTING);
-    struct asteriskd_private_chain_group *filter = add_group(plan, family,
+    struct asteriskd_private_chain_group *filter = asteriskd_rules_add_private_group(plan, family,
         ASTERISKD_IP_TABLE_FILTER, ASTERISKD_CHAIN_ROUTING);
     // Dependencies first: group cleanup removes names in reverse order.
-    if (dns_uid && add_name(mangle, family == ASTERISKD_IP_FAMILY_IPV4
+    if (dns_uid && asteriskd_rules_add_private_name(mangle, family == ASTERISKD_IP_FAMILY_IPV4
             ? "ASTERISK_DNS_UID4" : "ASTERISK_DNS_UID6") != 0) return ASTERISKD_CONFIG_INVALID;
-    if (add_name(mangle, prerouting) != 0 || add_name(mangle, output) != 0 ||
-        add_name(filter, forward) != 0 || add_name(local, local_begin) != 0 ||
-        add_name(local, local_end) != 0) return ASTERISKD_CONFIG_INVALID;
+    if (asteriskd_rules_add_private_name(mangle, prerouting) != 0 || asteriskd_rules_add_private_name(mangle, output) != 0 ||
+        asteriskd_rules_add_private_name(filter, forward) != 0 || asteriskd_rules_add_private_name(local, local_begin) != 0 ||
+        asteriskd_rules_add_private_name(local, local_end) != 0) return ASTERISKD_CONFIG_INVALID;
 
-    struct asteriskd_traffic_hook_group *mangle_hooks = add_hook_group(plan, family,
-        ASTERISKD_IP_TABLE_MANGLE);
-    struct asteriskd_traffic_hook_group *filter_hooks = add_hook_group(plan, family,
-        ASTERISKD_IP_TABLE_FILTER);
+    struct asteriskd_traffic_hook_group *mangle_hooks = asteriskd_rules_add_hook_group(plan, family,
+        ASTERISKD_IP_TABLE_MANGLE, ASTERISKD_CHAIN_ROUTING, ASTERISKD_RULE_ROUTING_ENTRY);
+    struct asteriskd_traffic_hook_group *filter_hooks = asteriskd_rules_add_hook_group(plan, family,
+        ASTERISKD_IP_TABLE_FILTER, ASTERISKD_CHAIN_ROUTING, ASTERISKD_RULE_ROUTING_ENTRY);
     enum asteriskd_hook_match match = dns_only ? ASTERISKD_HOOK_DNS_UDP : ASTERISKD_HOOK_ANY;
     if (asteriskd_rules_add_jump(
             mangle_hooks, ASTERISKD_BUILTIN_PREROUTING, true, match, prerouting) != 0 ||

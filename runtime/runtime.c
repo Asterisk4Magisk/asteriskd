@@ -1,7 +1,11 @@
 // Copyright 2026, Asterisk4Magisk contributors
 // SPDX-License-Identifier: GPL-3.0
 
-#include "supervisor/supervisor.h"
+#include "runtime/runtime.h"
+
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
 
 static void poll_builder_init(struct asteriskd_poll_builder *builder) {
     if (builder != NULL) memset(builder, 0, sizeof(*builder));
@@ -209,8 +213,7 @@ static bool runtime_effects_valid(const struct asteriskd_runtime_effect_backend 
         effects->network_immediate == NULL || effects->reconcile == NULL ||
         effects->set_children_paused == NULL || effects->quiesce_traffic == NULL ||
         effects->remove_rules == NULL || effects->close_network == NULL ||
-        effects->stop_core == NULL || effects->restore_best_effort == NULL ||
-        effects->release == NULL) return false;
+        effects->stop_core == NULL || effects->restore_best_effort == NULL) return false;
     if (config->matcher.enabled &&
         (effects->ensure_platform_capability == NULL || effects->start_matcher == NULL ||
          effects->stop_matcher == NULL)) return false;
@@ -257,7 +260,7 @@ static int runtime_save_child(
     return runtime_save(runtime);
 }
 
-static int runtime_lifecycle_acquire(void *opaque) {
+static int runtime_lifecycle_prepare(void *opaque) {
     struct asteriskd_runtime *runtime = opaque;
     asteriskd_state_clear_failure(runtime->state);
     return asteriskd_state_set_matcher(
@@ -417,13 +420,8 @@ static int runtime_lifecycle_restore_best_effort(void *opaque) {
     return runtime->effects->restore_best_effort(runtime->effects->context);
 }
 
-static int runtime_lifecycle_release(void *opaque) {
-    struct asteriskd_runtime *runtime = opaque;
-    return runtime->effects->release(runtime->effects->context);
-}
-
 static const struct asteriskd_lifecycle_backend runtime_lifecycle_backend = {
-    .acquire = runtime_lifecycle_acquire,
+    .prepare = runtime_lifecycle_prepare,
     .start_core = runtime_lifecycle_start_core,
     .wait_core = runtime_lifecycle_wait_core,
     .ensure_platform_capability = runtime_lifecycle_capability,
@@ -442,7 +440,6 @@ static const struct asteriskd_lifecycle_backend runtime_lifecycle_backend = {
     .stop_helper = runtime_lifecycle_stop_helper,
     .stop_core = runtime_lifecycle_stop_core,
     .restore_best_effort = runtime_lifecycle_restore_best_effort,
-    .release = runtime_lifecycle_release,
 };
 
 static int runtime_set_failure(struct asteriskd_runtime *runtime,
@@ -479,10 +476,8 @@ int asteriskd_runtime_accept_delta(
         asteriskd_lifecycle_request_stop(&runtime->lifecycle, delta->stop_reason) ==
             ASTERISKD_CONFIG_INVALID) return ASTERISKD_CONFIG_INVALID;
     if ((delta->flags & ASTERISKD_DELTA_CHILD_EXITED) != 0U) {
-        int status = delta->child_exit.has_exit_code ? delta->child_exit.exit_code :
-            128 + delta->child_exit.signal_number;
         if (asteriskd_lifecycle_on_child_exit(
-                &runtime->lifecycle, delta->child_role, status) == ASTERISKD_CONFIG_INVALID) {
+                &runtime->lifecycle, delta->child_role) == ASTERISKD_CONFIG_INVALID) {
             return ASTERISKD_CONFIG_INVALID;
         }
     }
@@ -604,7 +599,6 @@ static enum asteriskd_component runtime_start_failure_component(const char *stag
     if (strcmp(stage, "apply_rules") == 0 || strcmp(stage, "verify") == 0) {
         return ASTERISKD_COMPONENT_RULES;
     }
-    if (strcmp(stage, "recover") == 0) return ASTERISKD_COMPONENT_STATE;
     return ASTERISKD_COMPONENT_RUNTIME;
 }
 
@@ -670,7 +664,7 @@ static int runtime_finish(struct asteriskd_runtime *runtime,
     bool abnormal = reason != ASTERISKD_LIFECYCLE_REASON_CONTROL_STOP &&
         reason != ASTERISKD_LIFECYCLE_REASON_SIGTERM &&
         reason != ASTERISKD_LIFECYCLE_REASON_SIGINT;
-    if (abnormal && runtime_record_terminal_failure(runtime, reason, delta) != 0) abnormal = true;
+    if (abnormal) (void)runtime_record_terminal_failure(runtime, reason, delta);
     if (runtime_set_phase(runtime, ASTERISKD_PHASE_STOPPING) != 0 ||
         runtime_publish_event(runtime, ASTERISKD_CONTROL_EVENT_STOPPING) != 0) abnormal = true;
     int stopped = asteriskd_lifecycle_stop(&runtime->lifecycle);

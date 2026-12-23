@@ -12,6 +12,9 @@ struct asteriskd_config;
 #define ASTERISKD_DNS_FRAME_VERSION 1
 #define ASTERISKD_DNS_HEADER_SIZE 40
 #define ASTERISKD_DNS_COMMAND_TIMEOUT_MILLIS 2000
+#define ASTERISKD_DNS_CAP_NETWORK_DISCOVERY 2U
+#define ASTERISKD_DNS_CAP_DNS_ROUTES 4U
+#define ASTERISKD_DNS_CAP_DRAIN_EVENTS 8U
 enum asteriskd_dns_opcode {
     ASTERISKD_DNS_OP_HELLO = 1,
     ASTERISKD_DNS_OP_PREPARE = 2,
@@ -80,8 +83,6 @@ struct asteriskd_dns_client {
     bool prepare_retry;
     // PREPARE answered BUSY while the previous session drains; transient.
     bool prepare_draining;
-    // Module reports release progress with NETWORK_CHANGED; no drain timer.
-    bool drain_events;
     unsigned char *tx;
     size_t tx_size, tx_offset, rx_size;
     unsigned char rx[68 + 32 * ASTERISKD_DNS_MAX_ROUTES];

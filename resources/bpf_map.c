@@ -1,7 +1,7 @@
 // Copyright 2026, Asterisk4Magisk contributors
 // SPDX-License-Identifier: GPL-3.0
 
-#include "asteriskd.h"
+#include "resources/resources.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,9 +28,9 @@ struct asteriskd_lpm6_key_v2 {
 _Static_assert(sizeof(struct asteriskd_lpm4_key_v2) == 8U, "IPv4 LPM key ABI");
 _Static_assert(sizeof(struct asteriskd_lpm6_key_v2) == 20U, "IPv6 LPM key ABI");
 
-static bool backend_valid(const struct asteriskd_bpf_map_backend *backend) {
-    return backend != NULL && backend->open_pinned != NULL && backend->get_info != NULL &&
-        backend->update != NULL && backend->get_next != NULL && backend->delete_key != NULL &&
+static bool backend_valid(const struct asteriskd_bpf_backend *backend) {
+    return backend != NULL && backend->open_pinned != NULL && backend->map_info != NULL &&
+        backend->update != NULL && backend->map_next != NULL && backend->delete_key != NULL &&
         backend->close != NULL;
 }
 
@@ -75,7 +75,7 @@ static bool desired_contains(
 }
 
 int asteriskd_bpf_local_map_reconcile(
-    const struct asteriskd_bpf_map_backend *backend,
+    const struct asteriskd_bpf_backend *backend,
     const char *pin_path,
     uint64_t expected_object_id,
     const struct asteriskd_address_set *addresses,
@@ -118,7 +118,7 @@ int asteriskd_bpf_local_map_reconcile(
     }
     struct asteriskd_bpf_map_info info;
     memset(&info, 0, sizeof(info));
-    if (backend->get_info(backend->context, map_fd, &info) != 0 ||
+    if (backend->map_info(backend->context, map_fd, &info) != 0 ||
         !map_info_valid(&info, expected_object_id, key_size)) {
         asteriskd_error_copy(error, error_size, "pinned BPF map identity mismatch");
         goto done;
@@ -135,7 +135,7 @@ int asteriskd_bpf_local_map_reconcile(
     while (true) {
         bool has_next = false;
         void *current = existing_count == 0U ? NULL : existing + (existing_count - 1U) * key_size;
-        if (backend->get_next(backend->context, map_fd, current, key_size,
+        if (backend->map_next(backend->context, map_fd, current, key_size,
                 existing + existing_count * key_size, &has_next) != 0) {
             asteriskd_error_copy(error, error_size, "BPF map enumeration failed");
             goto done;

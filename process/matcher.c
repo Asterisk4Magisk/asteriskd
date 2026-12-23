@@ -1,7 +1,8 @@
 // Copyright 2026, Asterisk4Magisk contributors
 // SPDX-License-Identifier: GPL-3.0
 
-#include "asteriskd.h"
+#include "process/process.h"
+#include "resources/resources.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -214,7 +215,6 @@ int asteriskd_matcher_pin_records_build(
     for (size_t index = 0U; index < plan->pin_count; ++index) {
         records[index].kind = ASTERISKD_RESOURCE_OPERATION_BPF_PIN;
         records[index].resource.bpf_pin.pin_id = plan->pins[index].pin_id;
-        records[index].resource.bpf_pin.original_presence = false;
     }
     *count = plan->pin_count;
     return 0;

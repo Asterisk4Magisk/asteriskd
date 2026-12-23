@@ -31,11 +31,6 @@ static bool system_cycle_failure_requires_shutdown(
     return !service_control_enabled || !cleanup_complete;
 }
 
-static bool system_admission_reconcile_ready(
-    bool listener_acquired, bool action_reactor_ready) {
-    return listener_acquired && action_reactor_ready;
-}
-
 int asteriskd_supervisor_runtime_clock(void *opaque, int64_t *milliseconds) {
     (void)opaque;
     struct timespec now;
@@ -701,9 +696,6 @@ static int system_effect_event(void *opaque, enum asteriskd_control_event_type t
         system_event_is_final(type), (uint64_t)now);
 }
 
-int asteriskd_supervisor_reconcile_owned_resources(
-    struct asteriskd_system_supervisor *, char *, size_t);
-void asteriskd_supervisor_reconcile_error(char *, size_t, const char *);
 static int system_effect_stop_core(void *opaque);
 static int system_effect_remove_rules(void *opaque);
 
@@ -832,7 +824,7 @@ static bool system_readiness_done(void *opaque) {
     const struct asteriskd_child_identity *identity = system->readiness.role == ASTERISKD_CHILD_CORE
         ? &system->core_identity : &system->helper_identity;
     system->readiness_result = asteriskd_readiness_poll(
-        &system->loaded_config.config, &system->readiness, identity, &system->readiness_backend,
+        &system->readiness, identity, &system->readiness_backend,
         (uint64_t)now, asteriskd_runtime_lifecycle_stop_requested(system->runtime));
     return system->readiness_result != ASTERISKD_READINESS_PENDING;
 }
@@ -856,7 +848,7 @@ static void system_log_readiness_failure(struct asteriskd_system_supervisor *sys
     if (result == ASTERISKD_READINESS_READY || result == ASTERISKD_READINESS_STOP_REQUESTED) return;
     char target[96U];
     if (asteriskd_readiness_target_describe(
-            &system->loaded_config.config, role, target, sizeof(target)) != 0) {
+            &system->readiness.target, target, sizeof(target)) != 0) {
         (void)snprintf(target, sizeof(target), "%s", "unknown");
     }
     char message[256U];
@@ -883,11 +875,8 @@ static int system_wait_ready(struct asteriskd_system_supervisor *system,
         .armed = true,
         .monotonic_milliseconds = (int64_t)system->readiness.deadline_milliseconds,
     };
-    // eBPF has no listener to probe. Child exit and stop still wake the reactor.
-    uint32_t interval = system->readiness.mode == ASTERISKD_MODE_EBPF
-        ? ASTERISKD_EBPF_SURVIVAL_MILLIS : ASTERISKD_READINESS_POLL_INTERVAL_MILLIS;
     int pumped = asteriskd_supervisor_pump_condition_periodic(system, &deadline,
-        interval, system_readiness_done);
+        ASTERISKD_READINESS_POLL_INTERVAL_MILLIS, system_readiness_done);
     if (pumped == 0 && system->readiness_result == ASTERISKD_READINESS_READY) return 0;
     system_log_readiness_failure(system, role, system->readiness_result);
     return system->readiness_result == ASTERISKD_READINESS_TIMEOUT
@@ -1408,11 +1397,6 @@ static int system_effect_remove_rules(void *opaque) {
     return 0;
 }
 
-static int system_effect_noop(void *opaque) {
-    (void)opaque;
-    return 0;
-}
-
 static int system_effect_close_network(void *opaque) {
     struct asteriskd_system_supervisor *system = opaque;
     if (system->ipv6_cleanup_required || system->ipv6_scan_pending)
@@ -1472,7 +1456,6 @@ static struct asteriskd_runtime_effect_backend system_runtime_effects(
         .stop_helper = system_effect_stop_helper,
         .stop_core = system_effect_stop_core,
         .restore_best_effort = system_effect_restore_best_effort,
-        .release = system_effect_noop,
     };
     return effects;
 }
@@ -1716,7 +1699,7 @@ static int system_runtime_run(const char *config_path, bool initial_start, bool 
         ? (const unsigned char *)system.loaded_config.config.age_secret_key : NULL;
     size_t secret_length = secret == NULL ? 0U : strlen((const char *)secret);
     if (asteriskd_log_open(&system.logger, system.loaded_config.config.log_path,
-            secret, secret_length, NULL, error, sizeof(error)) != 0 ||
+            secret, secret_length, error, sizeof(error)) != 0 ||
         asteriskd_state_store_init(&system.store, system.loaded_config.config.state_path,
             error, sizeof(error)) != ASTERISKD_STATE_OK) {
         (void)close(listener);
@@ -1833,9 +1816,7 @@ static int system_runtime_run(const char *config_path, bool initial_start, bool 
         (void)sigprocmask(SIG_SETMASK, &previous, NULL);
         return 1;
     }
-    if (!system_admission_reconcile_ready(
-            listened == ASTERISKD_CONTROL_LISTENER_OK, system.runtime != NULL) ||
-        asteriskd_supervisor_reconcile_owned_resources(&system, error, sizeof(error)) != 0) {
+    if (listened != ASTERISKD_CONTROL_LISTENER_OK || system.runtime == NULL) {
         *has_early_result = true;
         (void)system_start_result(early_result, ASTERISKD_CONTROL_RESULT_START_FAILED,
             error[0] != '\0' ? error : "owned resource reconciliation failed", NULL);
@@ -1843,6 +1824,7 @@ static int system_runtime_run(const char *config_path, bool initial_start, bool 
         (void)sigprocmask(SIG_SETMASK, &previous, NULL);
         return 1;
     }
+    asteriskd_supervisor_reconcile_owned_resources(&system);
     asteriskd_supervisor_ipv6_fallback_clear(&system);
     asteriskd_supervisor_root_egress(&system, ASTERISKD_NETWORK_RULE_GROUPS);
     asteriskd_control_server_enable_accepting(system.control, true);
