@@ -13,7 +13,7 @@
 #include "service/keyguard.h"
 #include "service/binder.h"
 #include "service/power.h"
-#include "shared/bpf_cgroup_owned.h"
+#include "shared/cgroup_bpf.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -23,7 +23,7 @@
 #include <string.h>
 
 #if defined(__linux__) || defined(__ANDROID__)
-#include "shared/udp6_recovery_netlink.h"
+#include "shared/tc_udp6_recovery.h"
 
 #include <arpa/inet.h>
 #include <ifaddrs.h>

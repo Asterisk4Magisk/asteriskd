@@ -1,8 +1,9 @@
 // Copyright 2026, Asterisk4Magisk contributors
 // SPDX-License-Identifier: GPL-3.0
 // Shared fixed TC resource contract; keep byte-identical in bpf2socks/asteriskd.
-#ifndef ASTERISK_UDP6_RECOVERY_NETLINK_H
-#define ASTERISK_UDP6_RECOVERY_NETLINK_H
+#ifndef ASTERISK_TC_UDP6_RECOVERY_H
+#define ASTERISK_TC_UDP6_RECOVERY_H
+#include "netlink_reply.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <linux/if_ether.h>
@@ -38,13 +39,7 @@ struct asterisk_udp6_recovery_request {
 };
 
 static inline int asterisk_udp6_recovery_socket(void) {
-    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
-    if (fd < 0) return -1;
-    struct timeval timeout = {.tv_sec = 2};
-    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0) {
-        int saved = errno; close(fd); errno = saved; return -1;
-    }
-    return fd;
+    return socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
 }
 
 static inline void asterisk_udp6_recovery_request_init(struct asterisk_udp6_recovery_request *request, unsigned type, unsigned flags,
@@ -82,18 +77,18 @@ static inline int asterisk_udp6_recovery_transaction(const struct asterisk_udp6_
     int fd = asterisk_udp6_recovery_socket();
     if (fd < 0) return -1;
     int result = asterisk_udp6_recovery_send(fd, request);
-    unsigned char buffer[4096];
+    int64_t deadline = asterisk_netlink_now_ms() + 2000;
+    _Alignas(struct nlmsghdr) unsigned char buffer[4096];
     while (result == 0) {
-        ssize_t length = recv(fd, buffer, sizeof(buffer), 0);
-        if (length < 0 && errno == EINTR) continue;
+        int length = asterisk_netlink_receive(fd, -1, deadline, buffer, sizeof(buffer));
         if (length <= 0) { result = -1; break; }
         int remaining = (int)length;
         for (struct nlmsghdr *h = (void *)buffer; NLMSG_OK(h, (unsigned)remaining);
              h = NLMSG_NEXT(h, remaining)) {
-            if (h->nlmsg_type != NLMSG_ERROR || h->nlmsg_len < NLMSG_LENGTH(sizeof(struct nlmsgerr))) continue;
+            if (h->nlmsg_type != NLMSG_ERROR) continue;
             int error = ((struct nlmsgerr *)NLMSG_DATA(h))->error;
             close(fd);
-            if (error != 0) { errno = -error; return -1; }
+            if (error != 0) { errno = error < 0 && error >= -4095 ? -error : EPROTO; return -1; }
             return 0;
         }
     }
@@ -124,23 +119,26 @@ static inline int asterisk_udp6_recovery_inspect(unsigned ifindex, unsigned pare
     if (fd < 0) return -1;
     if (asterisk_udp6_recovery_send(fd, &request) < 0) { int saved = errno; close(fd); errno = saved; return -1; }
     int found = 0;
-    unsigned char buffer[16384];
+    unsigned initial_total = *total;
+    int64_t deadline = asterisk_netlink_now_ms() + 2000;
+    _Alignas(struct nlmsghdr) unsigned char buffer[16384];
     for (;;) {
-        ssize_t length = recv(fd, buffer, sizeof(buffer), 0);
-        if (length < 0 && errno == EINTR) continue;
+        int length = asterisk_netlink_receive(fd, -1, deadline, buffer, sizeof(buffer));
         if (length <= 0) { int saved = errno; close(fd); errno = saved; return -1; }
         int remaining = (int)length;
         for (struct nlmsghdr *h = (void *)buffer; NLMSG_OK(h, (unsigned)remaining);
              h = NLMSG_NEXT(h, remaining)) {
             if (h->nlmsg_type == NLMSG_DONE) { close(fd); return found; }
             if (h->nlmsg_type == NLMSG_ERROR) {
-                int error = h->nlmsg_len >= NLMSG_LENGTH(sizeof(struct nlmsgerr))
-                    ? ((struct nlmsgerr *)NLMSG_DATA(h))->error : -EPROTO;
+                int error = ((struct nlmsgerr *)NLMSG_DATA(h))->error;
                 close(fd);
-                if (error == -EINVAL || error == -ENOENT) return found;
-                errno = error < 0 ? -error : EPROTO; return -1;
+                /* A missing clsact can reject GETTFILTER before the dump starts. */
+                if (*total == initial_total && (error == -EINVAL || error == -ENOENT)) return 0;
+                errno = error < 0 && error >= -4095 ? -error : EPROTO;
+                return -1;
             }
-            if (h->nlmsg_type != RTM_NEWTFILTER || h->nlmsg_len < NLMSG_LENGTH(sizeof(struct tcmsg))) continue;
+            if (h->nlmsg_type != RTM_NEWTFILTER) continue;
+            if (h->nlmsg_len < NLMSG_LENGTH(sizeof(struct tcmsg))) { close(fd); errno = EPROTO; return -1; }
             struct tcmsg *message = NLMSG_DATA(h);
             ++*total;
             if (message->tcm_handle != ASTERISK_UDP6_RECOVERY_HANDLE ||
@@ -188,18 +186,23 @@ static inline int asterisk_udp6_recovery_reconcile(bool remove) {
     if (loopback == 0U) return 0;
     const unsigned parents[2] = {ASTERISK_UDP6_RECOVERY_INGRESS, ASTERISK_UDP6_RECOVERY_EGRESS};
     const char *names[2] = {"b2s_u6_recover", "b2s_u6_record"};
-    int result = 0;
+    int first_error = 0;
     for (unsigned i = 0U; i < 2U; ++i) {
         unsigned total = 0U;
         int state = asterisk_udp6_recovery_inspect(loopback, parents[i], names[i], &total);
-        if (state < 0) { result = -1; continue; }
-        if (state != 1) continue;
-        if (!remove) { errno = EBUSY; result = -1; continue; }
-        if (asterisk_udp6_recovery_filter_change(loopback, parents[i], -1, true) < 0) { result = -1; continue; }
-        total = 0U;
-        state = asterisk_udp6_recovery_inspect(loopback, parents[i], names[i], &total);
-        if (state < 0 || state == 1) { errno = EBUSY; result = -1; }
+        if (state == 1 && remove) {
+            if (asterisk_udp6_recovery_filter_change(loopback, parents[i], -1, true) < 0 && errno != ENOENT) {
+                if (!first_error) first_error = errno;
+                continue;
+            }
+            total = 0U;
+            state = asterisk_udp6_recovery_inspect(loopback, parents[i], names[i], &total);
+        }
+        if (!first_error && state < 0) first_error = errno;
+        if (!first_error && state == 1) first_error = EBUSY;
     }
-    return result;
+    if (!first_error) return 0;
+    errno = first_error;
+    return -1;
 }
 #endif

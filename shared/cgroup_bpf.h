@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0
 // Shared fixed cgroup program contract; keep byte-identical in bpf2socks/asteriskd.
 
-#ifndef ASTERISK_BPF_CGROUP_OWNED_H
-#define ASTERISK_BPF_CGROUP_OWNED_H
+#ifndef ASTERISK_CGROUP_BPF_H
+#define ASTERISK_CGROUP_BPF_H
 
 #include <errno.h>
 #include <fcntl.h>
