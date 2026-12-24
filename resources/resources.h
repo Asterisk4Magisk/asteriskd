@@ -359,7 +359,6 @@ struct asteriskd_bpf_backend {
 struct asteriskd_matcher_verified_pin {
     enum asteriskd_pin_id pin_id;
     uint64_t object_id;
-    unsigned char tag[ASTERISKD_BPF_PROGRAM_TAG_SIZE];
 };
 
 struct asteriskd_matcher_verification {

@@ -884,8 +884,7 @@ static int parse_hev(
     };
     size_t values[13];
     struct asteriskd_hev_helper_config *hev = &config->helper.value.hev;
-    if (object_fields(document, object, names,
-            document->tokens[object].child_count == 13U ? 13U : 12U, values) != 0 ||
+    if (object_fields(document, object, names, 13U, values) != 0 ||
         !token_equals(document, values[0], "hev-socks5-tunnel") ||
         copy_string(document, values[1], hev->executable_path, sizeof(hev->executable_path)) != 0 ||
         !path_is_normal(hev->executable_path) ||
@@ -913,11 +912,9 @@ static int parse_hev(
         if (copy_string(document, values[7], hev->ipv6_address, sizeof(hev->ipv6_address)) != 0 ||
             strchr(hev->ipv6_address, '/') != NULL || inet_pton(AF_INET6, hev->ipv6_address, (unsigned char[16]){0}) != 1) return -1;
     }
-    if (document->tokens[object].child_count == 13U &&
-        (copy_string(document, values[12], hev->flow_metadata_token,
-             sizeof(hev->flow_metadata_token)) != 0 ||
-            strlen(hev->flow_metadata_token) != 32U ||
-            strspn(hev->flow_metadata_token, "0123456789abcdef") != 32U))
+    if (copy_string(document, values[12], hev->flow_metadata_token, sizeof(hev->flow_metadata_token)) != 0 ||
+        strlen(hev->flow_metadata_token) != 32U ||
+        strspn(hev->flow_metadata_token, "0123456789abcdef") != 32U)
         return -1;
     config->helper.type = ASTERISKD_HELPER_HEV_SOCKS5_TUNNEL;
     return 0;
@@ -950,8 +947,7 @@ static int parse_bpf(
     };
     size_t values[19];
     struct asteriskd_bpf_helper_config *bpf = &config->helper.value.bpf;
-    if (object_fields(document, object, names,
-            document->tokens[object].child_count == 19U ? 19U : 18U, values) != 0 ||
+    if (object_fields(document, object, names, 19U, values) != 0 ||
         !token_equals(document, values[0], "bpf2socks") ||
         copy_string(document, values[1], bpf->executable_path, sizeof(bpf->executable_path)) != 0 ||
         !path_is_normal(bpf->executable_path) ||
@@ -992,11 +988,9 @@ static int parse_bpf(
         bpf->dns_transaction_timeout_milliseconds < 100U ||
         bpf->dns_transaction_timeout_milliseconds > 60000U)
         return -1;
-    if (document->tokens[object].child_count == 19U &&
-        (copy_string(document, values[18], bpf->flow_metadata_token,
-             sizeof(bpf->flow_metadata_token)) != 0 ||
-            strlen(bpf->flow_metadata_token) != 32U ||
-            strspn(bpf->flow_metadata_token, "0123456789abcdef") != 32U))
+    if (copy_string(document, values[18], bpf->flow_metadata_token, sizeof(bpf->flow_metadata_token)) != 0 ||
+        strlen(bpf->flow_metadata_token) != 32U ||
+        strspn(bpf->flow_metadata_token, "0123456789abcdef") != 32U)
         return -1;
     config->helper.type = ASTERISKD_HELPER_BPF2SOCKS;
     return 0;

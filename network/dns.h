@@ -79,7 +79,7 @@ struct asteriskd_dns_client {
     uint32_t request_id, result, retained;
     uint16_t opcode;
     uint64_t netd, deadline;
-    bool pending, complete, connected, suspended, busy, topology_changed, network_changed;
+    bool pending, connected, suspended, busy, topology_changed, network_changed;
     bool prepare_retry;
     // PREPARE answered BUSY while the previous session drains; transient.
     bool prepare_draining;

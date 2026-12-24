@@ -194,7 +194,9 @@ Top-level sections are:
   UID policy, and inline canonical direct CIDRs; `hotspotInterfaces` entries
   are exact names such as `ap0` or prefix selectors ending in `+` such as
   `wlan+`;
-- nullable `helper` (`hev-socks5-tunnel` or `bpf2socks`);
+- nullable `helper` (`hev-socks5-tunnel` or `bpf2socks`). Both require
+  `flowMetadataToken` (32 lowercase hexadecimal characters) matching the
+  authenticated loopback bridge in the core configuration;
 - nullable `matcher`, containing only its executable path.
 - optional `deepSleep` for experimental core suspension during Deep Doze.
 - optional `statsApi`, a loopback statistics guard for the NG owner:

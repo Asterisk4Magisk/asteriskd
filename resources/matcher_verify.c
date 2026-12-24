@@ -210,16 +210,13 @@ static int pin_shape(
     }
 }
 
-static int verify_pins(
+int asteriskd_matcher_verify(
     const struct asteriskd_config *config, const struct asteriskd_matcher_pin_plan *plan,
     const struct asteriskd_bpf_backend *backend,
-    const struct asteriskd_bpf_pin_ownership_backend *ownership,
-    bool allow_absent, struct asteriskd_matcher_verification *verification,
-    char *error, size_t error_capacity) {
+    struct asteriskd_matcher_verification *verification, char *error, size_t error_capacity) {
     if (verification != NULL) memset(verification, 0, sizeof(*verification));
     if (error != NULL && error_capacity != 0U) error[0] = '\0';
     if (config == NULL || plan == NULL || verification == NULL || !config->matcher.enabled ||
-        (allow_absent && (ownership == NULL || ownership->probe == NULL)) ||
         !backend_valid(backend) || plan->pin_count != (config->enable_ipv6 ? 4U : 2U) + (config->dns_enhancement ? 1U : 0U)) {
         asteriskd_error_copy(error, error_capacity, "invalid matcher verification input");
         return ASTERISKD_CONFIG_INVALID;
@@ -230,14 +227,6 @@ static int verify_pins(
     uint32_t direct_v4_id = 0U;
     uint32_t direct_v6_id = 0U;
     for (size_t index = 0U; index < plan->pin_count; ++index) {
-        uint64_t expected_object_id = 0U;
-        if (allow_absent) {
-            bool exists = true;
-            if (ownership->probe(ownership->context, plan->pins[index].path,
-                    &exists, &expected_object_id) != 0 ||
-                (!exists && expected_object_id != 0U)) goto mismatch;
-            if (!exists) continue;
-        }
         bool output = false;
         enum matcher_map_role direct_role;
         if (pin_shape(plan->pins[index].pin_id, &output, &direct_role) != 0) goto mismatch;
@@ -250,8 +239,7 @@ static int verify_pins(
         if (backend->program_info(backend->context, program_fd, &info) != 0 ||
             info.object_id == 0U || info.type != ASTERISKD_BPF_PROGRAM_TYPE_SOCKET_FILTER ||
             strcmp(info.name, plan->pins[index].program_name) != 0 || !tag_nonzero(info.tag) ||
-            info.map_count > ASTERISKD_BPF_PROGRAM_MAX_MAPS ||
-            (allow_absent && info.object_id != expected_object_id)) goto program_done;
+            info.map_count > ASTERISKD_BPF_PROGRAM_MAX_MAPS) goto program_done;
         bool needs_uid = output && config->app_policy_mode != ASTERISKD_APP_POLICY_GLOBAL;
         bool needs_direct = config->direct_cidrs != NULL &&
             plan->pins[index].pin_id != ASTERISKD_PIN_MATCHER_DNS_UID;
@@ -261,20 +249,19 @@ static int verify_pins(
         if (needs_uid) {
             uint32_t id = info.map_ids[map_index++];
             if (id == 0U || (uid_map_id != 0U && uid_map_id != id) ||
-                verify_map(config, backend, id, MATCHER_MAP_UID) != 0) goto program_done;
+                (uid_map_id == 0U && verify_map(config, backend, id, MATCHER_MAP_UID) != 0)) goto program_done;
             uid_map_id = id;
         }
         if (needs_direct) {
             uint32_t id = info.map_ids[map_index];
             uint32_t *known = direct_role == MATCHER_MAP_DIRECT_V4 ? &direct_v4_id : &direct_v6_id;
             if (id == 0U || (*known != 0U && *known != id) ||
-                verify_map(config, backend, id, direct_role) != 0) goto program_done;
+                (*known == 0U && verify_map(config, backend, id, direct_role) != 0)) goto program_done;
             *known = id;
         }
         struct asteriskd_matcher_verified_pin *verified = &result.pins[result.pin_count];
         verified->pin_id = plan->pins[index].pin_id;
         verified->object_id = info.object_id;
-        memcpy(verified->tag, info.tag, sizeof(info.tag));
         ++result.pin_count;
         item_result = 0;
 
@@ -289,12 +276,4 @@ program_done:
 mismatch:
     asteriskd_error_copy(error, error_capacity, "matcher pin or map verification failed");
     return ASTERISKD_CONFIG_IO;
-}
-
-int asteriskd_matcher_verify(
-    const struct asteriskd_config *config, const struct asteriskd_matcher_pin_plan *plan,
-    const struct asteriskd_bpf_backend *backend,
-    struct asteriskd_matcher_verification *verification, char *error, size_t error_capacity) {
-    return verify_pins(config, plan, backend, NULL, false,
-        verification, error, error_capacity);
 }
