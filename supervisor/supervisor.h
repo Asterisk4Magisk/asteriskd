@@ -122,7 +122,9 @@ struct system_rule_snapshot {
 
 struct system_deep_sleep {
     bool initialized, idle, frozen, wake;
-    unsigned retries;
+    unsigned retries, rapid_wakes;
+    unsigned freezes, input_wakes, idle_wakes, busy, skipped, transient;
+    int64_t frozen_since, frozen_ms;
     int epoll_fd, timer_fd;
     int64_t query_at, freeze_at;
 };
@@ -277,10 +279,11 @@ int asteriskd_supervisor_set_child_paused(struct asteriskd_system_supervisor *,
     bool pause, uint32_t timeout_ms);
 
 /* supervisor/deep_sleep.c */
-void asteriskd_supervisor_sleep_disable(struct asteriskd_system_supervisor *);
+void asteriskd_supervisor_sleep_disable(struct asteriskd_system_supervisor *, const char *reason);
 int asteriskd_supervisor_sleep_update(
     struct asteriskd_system_supervisor *, struct asteriskd_deadline *);
-bool asteriskd_supervisor_sleep_reset(struct asteriskd_system_supervisor *);
+bool asteriskd_supervisor_sleep_reset(
+    struct asteriskd_system_supervisor *, const char *interruption);
 
 /* supervisor/supervisor_action.c */
 bool asteriskd_supervisor_action_should_cancel(
@@ -294,8 +297,8 @@ int asteriskd_supervisor_finish_stop(
     struct asteriskd_system_supervisor *system, const struct asteriskd_stop_backend *backend);
 void asteriskd_supervisor_log_failure(struct asteriskd_system_supervisor *system,
     enum asteriskd_component component, const char *message);
-void asteriskd_supervisor_action_stderr_summary(
-    const struct asteriskd_system_supervisor *system, char *out, size_t size);
+void asteriskd_supervisor_action_summary(
+    const struct asteriskd_system_supervisor *system, int exit_status, char *out, size_t size);
 bool asteriskd_supervisor_message_fit(char *message, size_t size, int written);
 int asteriskd_supervisor_action_stdout_reserve(
     struct asteriskd_system_supervisor *system, size_t wanted);

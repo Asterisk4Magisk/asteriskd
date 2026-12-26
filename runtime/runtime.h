@@ -54,6 +54,7 @@ enum asteriskd_runtime_delta_flag {
     ASTERISKD_DELTA_FATAL = UINT32_C(1) << 5,
     ASTERISKD_DELTA_SERVICE_PAUSE = UINT32_C(1) << 6,
     ASTERISKD_DELTA_SERVICE_RESUME = UINT32_C(1) << 7,
+    ASTERISKD_DELTA_SLEEP_WAKE = UINT32_C(1) << 8,
 };
 
 struct asteriskd_runtime_delta {

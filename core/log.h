@@ -73,7 +73,6 @@ struct asteriskd_local_time {
     int minute;
     int second;
     int millisecond;
-    int utc_offset_minutes;
 };
 
 enum asteriskd_log_open_flags {

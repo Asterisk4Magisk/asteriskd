@@ -403,8 +403,8 @@ void asteriskd_supervisor_ipv6_fallback_sync(struct asteriskd_system_supervisor 
     }
     (void)asteriskd_log_line(&system->logger, ASTERISKD_LOG_LEVEL_WARNING,
         ASTERISKD_COMPONENT_NETWORK, ASTERISKD_LOG_EVENT_CAPABILITY_ADJUSTED,
-        network->ipv6_fallback ? "IPv6 UID routing deferred, retaining normal proxy routing" :
-            "IPv6 UID routing unavailable, retaining normal proxy routing");
+        network->ipv6_fallback ? "IPv6 UID routing deferred | Normal proxy routing retained"
+                               : "IPv6 UID routing unavailable | Normal proxy routing retained");
 }
 
 #endif

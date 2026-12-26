@@ -105,15 +105,15 @@ int asteriskd_supervisor_xtables_zero(struct asteriskd_system_supervisor *system
     int result = run_result == 0 && exit_status == 0 ? 0 : -1;
     if (result != 0) {
         const char *table_name = asteriskd_supervisor_table_name(table);
-        char stderr_summary[256U];
-        asteriskd_supervisor_action_stderr_summary(system, stderr_summary, sizeof(stderr_summary));
+        char summary[288U];
+        asteriskd_supervisor_action_summary(
+            run_result == 0 ? system : NULL, exit_status, summary, sizeof(summary));
         char message[512U];
         int written = snprintf(message, sizeof(message),
-            "xtables command failed: family=%s table=%s operation=%s chain=%s runner=%d "
-            "exitStatus=%d stderr=%s",
+            "Xtables command failed | family=%s | table=%s | operation=%s | chain=%s%s%s",
             family == ASTERISKD_IP_FAMILY_IPV6 ? "ipv6" : "ipv4",
             table_name == NULL ? "invalid" : table_name, operation, chain,
-            run_result, exit_status, run_result == 0 ? stderr_summary : "none");
+            run_result == 0 ? "" : " | Runner failed", summary);
         if (asteriskd_supervisor_message_fit(message, sizeof(message), written)) {
             asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_RULES, message);
         }
@@ -879,8 +879,8 @@ static int system_probe_private_chain(
     }
     char message[256U];
     int written = snprintf(message, sizeof(message),
-        "private chain mismatch: chain=%s checkedRules=%zu outputBytes=%zu",
-        chain, cursor.rules, observed_length);
+        "Private chain mismatch | chain=%s | checked_rules=%zu | output_bytes=%zu", chain,
+        cursor.rules, observed_length);
     if (asteriskd_supervisor_message_fit(message, sizeof(message), written)) {
         (void)asteriskd_log_line(&system->logger, ASTERISKD_LOG_LEVEL_ERROR,
             ASTERISKD_COMPONENT_RULES, ASTERISKD_LOG_EVENT_DIAGNOSTIC, message);
@@ -1294,15 +1294,15 @@ int asteriskd_supervisor_rule_snapshot_capture(
 failed:
     asteriskd_supervisor_rule_snapshot_destroy(&system->rule_snapshot);
     {
-        char stderr_summary[256U];
-        asteriskd_supervisor_action_stderr_summary(system, stderr_summary, sizeof(stderr_summary));
-        char message[384U];
+        char summary[288U];
+        asteriskd_supervisor_action_summary(
+            exit_status < 0 ? NULL : system, exit_status, summary, sizeof(summary));
+        char message[448U];
         int written = snprintf(message, sizeof(message),
-            "rule snapshot capture failed: source=%s family=%s exitStatus=%d "
-            "stdoutOverflow=%d stderr=%s",
+            "Rule snapshot capture failed | source=%s | family=%s%s%s",
             source == NULL ? "unknown" : source,
             failed_family == ASTERISKD_IP_FAMILY_IPV6 ? "ipv6" : "ipv4",
-            exit_status, system->action_stdout_overflow ? 1 : 0, stderr_summary);
+            system->action_stdout_overflow ? " | Output overflow" : "", summary);
         if (asteriskd_supervisor_message_fit(message, sizeof(message), written)) {
             asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_RULES, message);
         }

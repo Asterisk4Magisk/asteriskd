@@ -265,33 +265,37 @@ void asteriskd_supervisor_log_failure(struct asteriskd_system_supervisor *system
         component, ASTERISKD_LOG_EVENT_DIAGNOSTIC, message);
 }
 
-/* Collapse captured action stderr into one printable line for diagnostics. */
-void asteriskd_supervisor_action_stderr_summary(
-    const struct asteriskd_system_supervisor *system, char *out, size_t size) {
+/* Append only meaningful action fields. Pass NULL for failures before execution. */
+void asteriskd_supervisor_action_summary(
+    const struct asteriskd_system_supervisor *system, int exit_status, char *out, size_t size) {
     if (out == NULL || size == 0U) return;
+    char status[32U] = {0};
+    if (exit_status > 0) (void)snprintf(status, sizeof(status), " | exit_code=%d", exit_status);
+    char text[256U];
+    size_t length = system ? system->action_stderr_length : 0U;
     size_t used = 0U;
     bool pending_space = false;
-    for (size_t index = 0U; system != NULL && index < system->action_stderr_length &&
-            used + 1U < size; ++index) {
+    size_t index = 0U;
+    for (; index < length; ++index) {
         unsigned char byte = (unsigned char)system->action_stderr[index];
         if (byte == ' ' || byte == '\t' || byte == '\r' || byte == '\n') {
             pending_space = used != 0U;
             continue;
         }
+        if (used + (pending_space ? 2U : 1U) >= sizeof(text)) break;
         if (pending_space) {
-            out[used++] = ' ';
+            text[used++] = ' ';
             pending_space = false;
-            if (used + 1U >= size) break;
         }
-        out[used++] = byte < 0x21U || byte >= 0x7fU ? '?' : (char)byte;
+        text[used++] = byte < 0x21U || byte >= 0x7fU ? '?' : (char)byte;
     }
-    out[used] = '\0';
-    if (used == 0U) {
-        (void)snprintf(out, size, "%s", "none");
-    } else if (system->action_stderr_length == sizeof(system->action_stderr) &&
-        used + 4U < size) {
-        memcpy(&out[used], "...", 4U);
+    text[used] = '\0';
+    if (used && (index < length || length == sizeof(system->action_stderr))) {
+        if (used > sizeof(text) - 4U) used = sizeof(text) - 4U;
+        memcpy(text + used, "...", 4U);
     }
+    int written = snprintf(out, size, "%s%s%s", status, used ? " | stderr=" : "", text);
+    (void)asteriskd_supervisor_message_fit(out, size, written);
 }
 
 /*
@@ -336,10 +340,10 @@ int asteriskd_supervisor_action_run_spec(struct asteriskd_system_supervisor *sys
     if (system->action_spawned || spec == NULL || exit_status == NULL) {
         if (system != NULL && system->logger.opened) {
             char message[192U];
-            int written = snprintf(message, sizeof(message),
-                "action execution rejected: busy=%d spec=%d exitStatus=%d",
-                system->action_spawned ? 1 : 0, spec != NULL ? 1 : 0,
-                exit_status != NULL ? 1 : 0);
+            int written = snprintf(message, sizeof(message), "Action rejected%s%s%s",
+                system->action_spawned ? " | Another action is running" : "",
+                spec ? "" : " | Missing process specification",
+                exit_status ? "" : " | Missing exit status buffer");
             if (asteriskd_supervisor_message_fit(message, sizeof(message), written)) {
                 (void)asteriskd_log_line(&system->logger, ASTERISKD_LOG_LEVEL_ERROR,
                     ASTERISKD_COMPONENT_RUNTIME, ASTERISKD_LOG_EVENT_DIAGNOSTIC, message);
@@ -359,9 +363,8 @@ int asteriskd_supervisor_action_run_spec(struct asteriskd_system_supervisor *sys
     if (asteriskd_process_spawn_system(spec, &system->action_process,
             error, sizeof(error)) != 0) {
         char message[256U];
-        int written = snprintf(message, sizeof(message),
-            "action execution failed: phase=spawn detail=%s",
-            error[0] == '\0' ? "unavailable" : error);
+        int written = snprintf(message, sizeof(message), "Action failed | phase=spawn%s%s",
+            error[0] ? " | " : "", error);
         if (asteriskd_supervisor_message_fit(message, sizeof(message), written)) {
             (void)asteriskd_log_line(&system->logger,
                 system->owned_cleanup_in_progress ? ASTERISKD_LOG_LEVEL_WARNING : ASTERISKD_LOG_LEVEL_ERROR,
@@ -452,19 +455,26 @@ early_exit:
 
 failed:
     {
-        char stderr_summary[256U];
-        asteriskd_supervisor_action_stderr_summary(system, stderr_summary, sizeof(stderr_summary));
-        char message[640U];
-        int written = snprintf(message, sizeof(message),
-            "action execution failed: phase=%s reaped=%d setupComplete=%d setupFatal=%d "
-            "detail=%s stderr=%s",
-            failure_phase, system->action_reaped ? 1 : 0,
-            system->action_setup.complete ? 1 : 0,
-            system->action_setup.fatal ? 1 : 0,
-            error[0] == '\0' ? "unavailable" : error, stderr_summary);
-        if (asteriskd_supervisor_message_fit(message, sizeof(message), written)) {
-            asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_RUNTIME, message);
-        }
+    char summary[288U];
+    asteriskd_supervisor_action_summary(system,
+        system->action_exit.has_exit_code ? system->action_exit.exit_code : -1, summary,
+        sizeof(summary));
+    char setup_error[128U] = {0};
+    int number = system->action_setup.fatal_error_number;
+    if (system->action_setup.fatal && number > 0)
+        (void)snprintf(
+            setup_error, sizeof(setup_error), " | errno=%d (%s)", number, strerror(number));
+    char message[704U];
+    int written = snprintf(message, sizeof(message),
+        "Action failed | phase=%s | setup=%s%s%s%s%s%s", failure_phase,
+        system->action_setup.fatal          ? "failed"
+            : system->action_setup.complete ? "complete"
+                                            : "pending",
+        setup_error, system->action_reaped ? " | Process exited" : "", error[0] ? " | " : "", error,
+        summary);
+    if (asteriskd_supervisor_message_fit(message, sizeof(message), written)) {
+        asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_RUNTIME, message);
+    }
     }
     (void)system_action_cleanup(system, spec);
     asteriskd_child_process_close(&system->action_process);
@@ -595,12 +605,12 @@ static int system_action_run_document(
 
 static void system_rule_batch_log_failure(struct asteriskd_system_supervisor *system,
     const char *phase, const char *family, int exit_status) {
-    char stderr_summary[256U];
-    asteriskd_supervisor_action_stderr_summary(system, stderr_summary, sizeof(stderr_summary));
+    char summary[288U];
+    asteriskd_supervisor_action_summary(
+        exit_status < 0 ? NULL : system, exit_status, summary, sizeof(summary));
     char message[384U];
     int written = snprintf(message, sizeof(message),
-        "rule batch commit failed: phase=%s family=%s exitStatus=%d stderr=%s",
-        phase, family, exit_status, stderr_summary);
+        "Rule batch commit failed | phase=%s | family=%s%s", phase, family, summary);
     if (asteriskd_supervisor_message_fit(message, sizeof(message), written)) {
         asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_RULES, message);
     }
@@ -764,8 +774,11 @@ int asteriskd_supervisor_effect_capability(void *opaque) {
     if (prepared != 0) return prepared;
     if (error[0] != '\0') {
         char message[320U];
-        int written = snprintf(message, sizeof(message),
-            "optional SELinux policy setup incomplete; continuing: %s", error);
+        int written = result.partial_application
+            ? snprintf(message, sizeof(message),
+                  "SELinux policy partially applied | rules_applied=%zu", result.applied_rule_count)
+            : snprintf(message, sizeof(message), "SELinux policy setup %s | %s",
+                  result.tool_kind == ASTERISKD_CAPABILITY_TOOL_NONE ? "skipped" : "failed", error);
         if (asteriskd_supervisor_message_fit(message, sizeof(message), written)) {
             (void)asteriskd_log_line(&system->logger, ASTERISKD_LOG_LEVEL_WARNING,
                 ASTERISKD_COMPONENT_RUNTIME, ASTERISKD_LOG_EVENT_CAPABILITY_ADJUSTED, message);

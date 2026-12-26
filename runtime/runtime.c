@@ -7,6 +7,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+static const uint32_t runtime_terminal_flags =
+    ASTERISKD_DELTA_STOP_REQUESTED | ASTERISKD_DELTA_CHILD_EXITED | ASTERISKD_DELTA_FATAL;
+static const uint32_t runtime_dynamic_flags = ASTERISKD_DELTA_NETWORK_CHANGED |
+    ASTERISKD_DELTA_RECONCILE_DUE | ASTERISKD_DELTA_RULES_CHANGED | ASTERISKD_DELTA_SLEEP_WAKE |
+    ASTERISKD_DELTA_SERVICE_PAUSE | ASTERISKD_DELTA_SERVICE_RESUME;
+
 static void poll_builder_init(struct asteriskd_poll_builder *builder) {
     if (builder != NULL) memset(builder, 0, sizeof(*builder));
 }
@@ -200,8 +206,7 @@ int asteriskd_runtime_pump_until(struct asteriskd_runtime *runtime,
         int result = asteriskd_runtime_pump_once(runtime, deadline, &iteration);
         if (result != 0) return result;
         runtime_delta_merge(delta, &iteration);
-        if ((iteration.flags & (ASTERISKD_DELTA_STOP_REQUESTED |
-                ASTERISKD_DELTA_CHILD_EXITED | ASTERISKD_DELTA_FATAL)) != 0U) return 0;
+        if ((iteration.flags & runtime_terminal_flags) != 0U) return 0;
     }
 }
 
@@ -459,10 +464,7 @@ static int runtime_set_failure(struct asteriskd_runtime *runtime,
 
 int asteriskd_runtime_accept_delta(
     struct asteriskd_runtime *runtime, const struct asteriskd_runtime_delta *delta) {
-    const uint32_t known = ASTERISKD_DELTA_STOP_REQUESTED | ASTERISKD_DELTA_CHILD_EXITED |
-        ASTERISKD_DELTA_NETWORK_CHANGED | ASTERISKD_DELTA_RECONCILE_DUE |
-        ASTERISKD_DELTA_RULES_CHANGED | ASTERISKD_DELTA_FATAL |
-        ASTERISKD_DELTA_SERVICE_PAUSE | ASTERISKD_DELTA_SERVICE_RESUME;
+    const uint32_t known = runtime_terminal_flags | runtime_dynamic_flags;
     if (runtime == NULL || delta == NULL || (delta->flags & ~known) != 0U ||
         (((delta->flags & ASTERISKD_DELTA_STOP_REQUESTED) != 0U) !=
             (delta->stop_reason != ASTERISKD_LIFECYCLE_REASON_NONE)) ||
@@ -488,11 +490,33 @@ int asteriskd_runtime_accept_delta(
     return 0;
 }
 
+static void runtime_fail_io(
+    struct asteriskd_runtime *runtime, enum asteriskd_component component, const char *message) {
+    struct asteriskd_runtime_delta fatal;
+    asteriskd_runtime_delta_init(&fatal);
+    fatal.flags = ASTERISKD_DELTA_FATAL;
+    fatal.has_error = true;
+    fatal.error_code = ASTERISKD_FAILURE_IO_ERROR;
+    fatal.error_component = component;
+    (void)snprintf(fatal.error_message, sizeof(fatal.error_message), "%s", message);
+    (void)asteriskd_runtime_accept_delta(runtime, &fatal);
+}
+
+// Returns whether the backend ran. A nested stop or child exit retains its original cause.
+static bool runtime_update_sleep(
+    struct asteriskd_runtime *runtime, struct asteriskd_deadline *deadline) {
+    if (runtime->state->phase != ASTERISKD_PHASE_RUNNING || !runtime->effects->deep_sleep_update)
+        return false;
+    if (runtime->effects->deep_sleep_update(runtime->effects->context, deadline) != 0 &&
+        !asteriskd_runtime_lifecycle_stop_requested(runtime))
+        runtime_fail_io(runtime, ASTERISKD_COMPONENT_RUNTIME, "deep sleep update failed");
+    return true;
+}
+
 static int runtime_process_delta(
     struct asteriskd_runtime *runtime, const struct asteriskd_runtime_delta *delta) {
     struct asteriskd_runtime_delta terminal = *delta;
-    terminal.flags &= ASTERISKD_DELTA_STOP_REQUESTED |
-        ASTERISKD_DELTA_CHILD_EXITED | ASTERISKD_DELTA_FATAL;
+    terminal.flags &= runtime_terminal_flags;
     if ((terminal.flags & ASTERISKD_DELTA_STOP_REQUESTED) == 0U) {
         terminal.stop_reason = ASTERISKD_LIFECYCLE_REASON_NONE;
     }
@@ -538,6 +562,13 @@ static int runtime_process_delta(
                 delta->rule_categories, true) != 0) return ASTERISKD_CONFIG_IO;
     }
     if ((delta->flags & ASTERISKD_DELTA_RECONCILE_DUE) != 0U) {
+        if ((delta->flags & ASTERISKD_DELTA_SLEEP_WAKE) != 0U &&
+            runtime_update_sleep(runtime, &(struct asteriskd_deadline){0})) {
+            // Let the first packet through before rebuilding rules. Thaw confirmation
+            // can queue a stop or pause, so reconsider reconciliation on the next turn.
+            runtime->pending_delta.flags |= ASTERISKD_DELTA_RECONCILE_DUE;
+            return 0;
+        }
         uint64_t previous_generation = runtime->state->rules.generation;
         bool active = false;
         uint64_t generation = 0U;
@@ -555,20 +586,17 @@ static int runtime_process_delta(
 static int runtime_process_deferred_delta(
     struct asteriskd_runtime *runtime, bool *processed) {
     if (runtime == NULL || processed == NULL) return ASTERISKD_CONFIG_INVALID;
-    const uint32_t dynamic = ASTERISKD_DELTA_NETWORK_CHANGED |
-        ASTERISKD_DELTA_RECONCILE_DUE | ASTERISKD_DELTA_RULES_CHANGED |
-        ASTERISKD_DELTA_SERVICE_PAUSE | ASTERISKD_DELTA_SERVICE_RESUME;
-    *processed = (runtime->pending_delta.flags & dynamic) != 0U;
+    *processed = (runtime->pending_delta.flags & runtime_dynamic_flags) != 0U;
     if (!*processed) return 0;
     struct asteriskd_runtime_delta delta;
     asteriskd_runtime_delta_init(&delta);
-    delta.flags = runtime->pending_delta.flags & dynamic;
+    delta.flags = runtime->pending_delta.flags & runtime_dynamic_flags;
     if ((delta.flags & ASTERISKD_DELTA_RULES_CHANGED) != 0U) {
         delta.has_rules_summary = true;
         delta.rules_generation = runtime->pending_delta.rules_generation;
         delta.rule_categories = runtime->pending_delta.rule_categories;
     }
-    runtime->pending_delta.flags &= ~dynamic;
+    runtime->pending_delta.flags &= ~runtime_dynamic_flags;
     runtime->pending_delta.has_rules_summary = false;
     runtime->pending_delta.rules_generation = 0U;
     runtime->pending_delta.rule_categories = 0U;
@@ -741,37 +769,19 @@ int asteriskd_runtime_supervise(struct asteriskd_runtime *runtime,
         }
         bool processed = false;
         if (runtime_process_deferred_delta(runtime, &processed) != 0) {
-            struct asteriskd_runtime_delta fatal;
-            asteriskd_runtime_delta_init(&fatal);
-            fatal.flags = ASTERISKD_DELTA_FATAL;
-            fatal.has_error = true;
-            fatal.error_code = ASTERISKD_FAILURE_IO_ERROR;
-            fatal.error_component = ASTERISKD_COMPONENT_NETWORK;
-            (void)snprintf(fatal.error_message, sizeof(fatal.error_message), "%s",
-                "deferred reconciliation failed");
-            (void)asteriskd_runtime_accept_delta(runtime, &fatal);
+            runtime_fail_io(runtime, ASTERISKD_COMPONENT_NETWORK, "deferred reconciliation failed");
             continue;
         }
         if (processed) continue;
         struct asteriskd_deadline sleep_deadline = {0};
-        int sleep_result = 0;
-        if (runtime->state->phase == ASTERISKD_PHASE_RUNNING && effects->deep_sleep_update) {
-            sleep_result = effects->deep_sleep_update(effects->context, &sleep_deadline);
-            // Stop confirmation can pump the reactor and queue control actions.
-            if (asteriskd_runtime_lifecycle_stop_requested(runtime) ||
-                (!sleep_result && runtime->pending_delta.flags)) continue;
-        }
+        runtime_update_sleep(runtime, &sleep_deadline);
+        // Stop confirmation can pump the reactor and queue control actions.
+        if (asteriskd_runtime_lifecycle_stop_requested(runtime) || runtime->pending_delta.flags)
+            continue;
         struct asteriskd_runtime_delta delta;
-        if (sleep_result || asteriskd_runtime_pump_once(runtime, &sleep_deadline, &delta) != 0 ||
+        if (asteriskd_runtime_pump_once(runtime, &sleep_deadline, &delta) != 0 ||
             runtime_process_delta(runtime, &delta) != 0) {
-            asteriskd_runtime_delta_init(&delta);
-            delta.flags = ASTERISKD_DELTA_FATAL;
-            delta.has_error = true;
-            delta.error_code = ASTERISKD_FAILURE_IO_ERROR;
-            delta.error_component = ASTERISKD_COMPONENT_RUNTIME;
-            (void)snprintf(delta.error_message, sizeof(delta.error_message), "%s",
-                "reactor dispatch failed");
-            (void)asteriskd_runtime_accept_delta(runtime, &delta);
+            runtime_fail_io(runtime, ASTERISKD_COMPONENT_RUNTIME, "reactor dispatch failed");
         }
         reason = atomic_load_explicit(
             &runtime->lifecycle.terminal_reason, memory_order_acquire);

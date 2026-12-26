@@ -247,13 +247,12 @@ static int system_run_matcher_loader(struct asteriskd_system_supervisor *system)
         stage = "verify";
     }
     if (stage != NULL) {
-        char stderr_summary[256U];
-        asteriskd_supervisor_action_stderr_summary(system, stderr_summary, sizeof(stderr_summary));
+        char summary[288U];
+        asteriskd_supervisor_action_summary(
+            exit_status < 0 ? NULL : system, exit_status, summary, sizeof(summary));
         char message[640U];
-        int written = snprintf(message, sizeof(message),
-            "matcher loader failed: stage=%s exitStatus=%d detail=%s stderr=%s",
-            stage, exit_status, error[0] == '\0' ? "unavailable" : error,
-            strcmp(stage, "prepare") == 0 ? "none" : stderr_summary);
+        int written = snprintf(message, sizeof(message), "Matcher loader failed | stage=%s%s%s%s",
+            stage, error[0] ? " | " : "", error, summary);
         if (asteriskd_supervisor_message_fit(message, sizeof(message), written)) {
             asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_MATCHER, message);
         }
@@ -293,9 +292,10 @@ static int system_start_and_verify_b2s(struct asteriskd_system_supervisor *syste
         system->b2s_verified && !system->helper_reaped) return 0;
     char message[256U];
     int written = snprintf(message, sizeof(message),
-        "bpf2socks pin verification failed: helperReaped=%d timeoutMs=%" PRIu32 " detail=%s",
-        system->helper_reaped ? 1 : 0, system->loaded_config.config.readiness_timeout_milliseconds,
-        system->b2s_verify_error[0] == '\0' ? "unavailable" : system->b2s_verify_error);
+        "BPF2SOCKS pin verification failed%s | timeout_ms=%" PRIu32 "%s%s",
+        system->helper_reaped ? " | Helper exited" : "",
+        system->loaded_config.config.readiness_timeout_milliseconds,
+        system->b2s_verify_error[0] ? " | " : "", system->b2s_verify_error);
     if (asteriskd_supervisor_message_fit(message, sizeof(message), written)) {
         asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_HELPER, message);
     }
@@ -774,9 +774,9 @@ static int system_rules_apply_plan(
     if (applied == 0) return 0;
     asteriskd_supervisor_rule_snapshot_destroy(&system->rule_snapshot);
     char message[384U];
-    int written = snprintf(message, sizeof(message),
-        "rule transaction failed: result=%d records=%zu detail=%s",
-        applied, count, error[0] == '\0' ? "unavailable" : error);
+    int written =
+        snprintf(message, sizeof(message), "Rule transaction failed | result=%d | records=%zu%s%s",
+            applied, count, error[0] ? " | " : "", error);
     if (asteriskd_supervisor_message_fit(message, sizeof(message), written)) {
         asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_RULES, message);
     }
@@ -793,8 +793,7 @@ static int system_rules_apply_private(
     if (applied == 0) return 0;
     char message[256U];
     int written = snprintf(message, sizeof(message),
-        "private rules apply failed: result=%d detail=%s", applied,
-        error[0] == '\0' ? "unavailable" : error);
+        "Failed to apply private rules | result=%d%s%s", applied, error[0] ? " | " : "", error);
     if (asteriskd_supervisor_message_fit(message, sizeof(message), written)) {
         asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_RULES, message);
     }
@@ -807,7 +806,7 @@ static int system_rules_apply_route(
     struct asteriskd_resource_operation record;
     if (system_route_record(effect, &record) != 0) {
         asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_RULES,
-            "route rules apply failed: detail=route record is invalid");
+            "Failed to apply route rules | Invalid route record");
         return -1;
     }
     char error[128U] = {0};
@@ -815,9 +814,8 @@ static int system_rules_apply_route(
         system, &record, 1U, error, sizeof(error));
     if (applied == 0) return 0;
     char message[256U];
-    int written = snprintf(message, sizeof(message),
-        "route rules apply failed: result=%d detail=%s", applied,
-        error[0] == '\0' ? "unavailable" : error);
+    int written = snprintf(message, sizeof(message), "Failed to apply route rules | result=%d%s%s",
+        applied, error[0] ? " | " : "", error);
     if (asteriskd_supervisor_message_fit(message, sizeof(message), written)) {
         asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_RULES, message);
     }
@@ -835,10 +833,9 @@ static int system_rules_apply_hook(
     const char *table_name = asteriskd_supervisor_table_name(group->table);
     char message[256U];
     int written = snprintf(message, sizeof(message),
-        "hook rules apply failed: result=%d family=%s table=%s detail=%s",
-        applied, group->family == ASTERISKD_IP_FAMILY_IPV6 ? "ipv6" : "ipv4",
-        table_name == NULL ? "invalid" : table_name,
-        error[0] == '\0' ? "unavailable" : error);
+        "Failed to apply hook rules | result=%d | family=%s | table=%s%s%s", applied,
+        group->family == ASTERISKD_IP_FAMILY_IPV6 ? "ipv6" : "ipv4",
+        table_name == NULL ? "invalid" : table_name, error[0] ? " | " : "", error);
     if (asteriskd_supervisor_message_fit(message, sizeof(message), written)) {
         asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_RULES, message);
     }
@@ -920,7 +917,6 @@ int asteriskd_supervisor_network_effect_dispatch(void *opaque,
         return 0;
     }
     const struct asteriskd_sysctl_resource *sysctl = &request->sysctl;
-    char message[160U];
     uint8_t current = 0U;
     int present = asteriskd_supervisor_sysctl_read(sysctl, &current);
     if (!request->restore) {
@@ -933,12 +929,6 @@ int asteriskd_supervisor_network_effect_dispatch(void *opaque,
             if (error != NULL && error_size != 0U) error[0] = '\0';
             return 0;
         }
-        if (applied == 0 && sysctl->sysctl_id == ASTERISKD_SYSCTL_DISABLE_IPV6 &&
-            snprintf(message, sizeof(message), "system IPv6 disabled: interface=%s",
-                sysctl->interface_name) > 0) {
-            (void)asteriskd_log_line(&system->logger, ASTERISKD_LOG_LEVEL_INFO,
-                ASTERISKD_COMPONENT_NETWORK, ASTERISKD_LOG_EVENT_DIAGNOSTIC, message);
-        }
         return applied;
     }
     struct asteriskd_effect_backend backend = asteriskd_supervisor_effect_backend(system);
@@ -950,19 +940,18 @@ int asteriskd_supervisor_network_effect_dispatch(void *opaque,
     char restore_error[128U] = {0};
     int restored = asteriskd_effect_journal_restore(&system->volatile_effects,
         sysctl, &backend, restore_error, sizeof(restore_error));
-    if (restored != 0 && asteriskd_supervisor_sysctl_read(sysctl, &current) == 1) {
+    if (restored == 0) return 0;
+    if (asteriskd_supervisor_sysctl_read(sysctl, &current) == 1) {
         asteriskd_effect_journal_forget(&system->volatile_effects, sysctl);
         return 0;
     }
     // A failed restore stays journaled; graceful cleanup retries it.
-    int written = restored == 0
-        ? snprintf(message, sizeof(message), "system IPv6 restored: interface=%s",
-            sysctl->interface_name)
-        : snprintf(message, sizeof(message), "system IPv6 restore deferred: interface=%s detail=%s",
-            sysctl->interface_name, restore_error[0] == '\0' ? "unavailable" : restore_error);
+    char message[256U];
+    int written =
+        snprintf(message, sizeof(message), "System IPv6 restore deferred | interface=%s%s%s",
+            sysctl->interface_name, restore_error[0] ? " | " : "", restore_error);
     if (written > 0) {
-        (void)asteriskd_log_line(&system->logger,
-            restored == 0 ? ASTERISKD_LOG_LEVEL_INFO : ASTERISKD_LOG_LEVEL_WARNING,
+        (void)asteriskd_log_line(&system->logger, ASTERISKD_LOG_LEVEL_WARNING,
             ASTERISKD_COMPONENT_NETWORK, ASTERISKD_LOG_EVENT_DIAGNOSTIC, message);
     }
     return 0;
@@ -974,19 +963,11 @@ int asteriskd_supervisor_sync_ipv6_guard(struct asteriskd_system_supervisor *sys
     if (asteriskd_network_sync_ipv6_guard(&system->network, error, sizeof(error)) != 0 ||
         asteriskd_network_apply_immediate(&system->network, error, sizeof(error)) != 0) {
         char message[192U];
-        if (snprintf(message, sizeof(message), "system IPv6 guard sync failed: detail=%s",
-                error[0] == '\0' ? "unavailable" : error) > 0) {
+        if (snprintf(message, sizeof(message), "System IPv6 guard sync failed%s%s",
+                error[0] ? " | " : "", error) > 0) {
             asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_NETWORK, message);
         }
         return -1;
-    }
-    char networks[256U];
-    asteriskd_network_describe_ipv6_guard(&system->network, networks, sizeof(networks));
-    char message[320U];
-    if (snprintf(message, sizeof(message), "system IPv6 guard networks: %s",
-            networks[0] == '\0' ? "none" : networks) > 0) {
-        (void)asteriskd_log_line(&system->logger, ASTERISKD_LOG_LEVEL_INFO,
-            ASTERISKD_COMPONENT_NETWORK, ASTERISKD_LOG_EVENT_DIAGNOSTIC, message);
     }
     return 0;
 }
@@ -1034,7 +1015,7 @@ int asteriskd_supervisor_effect_rules(
     if (failed_stage != NULL) {
         char message[160U];
         int written =
-            snprintf(message, sizeof(message), "rules apply failed: stage=%s", failed_stage);
+            snprintf(message, sizeof(message), "Failed to apply rules | stage=%s", failed_stage);
         if (asteriskd_supervisor_message_fit(message, sizeof(message), written)) {
             asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_RULES, message);
         }

@@ -27,12 +27,7 @@
 
 #define LOG_MAX_SERIALIZED (256U * 1024U)
 
-static const char *const level_names[] = {"debug", "info", "warning", "error"};
-static const char *const event_names[] = {
-    "starting", "running", "stopping", "stopped", "child-output", "state-loaded",
-    "state-saved", "state-invalid", "network-changed", "capability-adjusted",
-    "io-error", "diagnostic",
-};
+static const char *const level_names[] = {"DEBUG", "INFO", "WARN", "ERROR"};
 
 static const char *core_start_failure_stage_name(
     enum asteriskd_core_start_failure_stage stage) {
@@ -60,15 +55,15 @@ int asteriskd_core_start_diagnostic_format(
     }
     const char *stage = core_start_failure_stage_name(diagnostic->stage);
     if (stage == NULL) return ASTERISKD_LOG_INVALID;
-    int count = snprintf(output, output_size,
-        "core start failed: stage=%s setupComplete=%d setupFatal=%d "
-        "setupErrno=%d reaped=%d detail=%s",
-        stage,
-        diagnostic->setup_complete ? 1 : 0,
-        diagnostic->setup_fatal ? 1 : 0,
-        diagnostic->setup_error_number,
-        diagnostic->reaped ? 1 : 0,
-        diagnostic->detail);
+    char error[128] = "";
+    int number = diagnostic->setup_error_number;
+    if (number) {
+        (void)snprintf(error, sizeof(error), " | errno=%d (%.96s)", number, strerror(number));
+    }
+    int count = snprintf(output, output_size, "Core startup failed | stage=%s%s%s%s%s%s%s", stage,
+        error, diagnostic->detail[0] ? " | " : "", diagnostic->detail,
+        diagnostic->setup_complete ? " | setup_complete=1" : "",
+        diagnostic->setup_fatal ? " | setup_fatal=1" : "", diagnostic->reaped ? " | reaped=1" : "");
     return count >= 0 && (size_t)count < output_size
         ? ASTERISKD_LOG_OK : ASTERISKD_LOG_INVALID;
 }
@@ -135,13 +130,14 @@ static void builder_format(struct log_builder *builder, const char *format, ...)
     builder_bytes(builder, bytes, (size_t)count);
 }
 
-static bool valid_utf8_sequence(const unsigned char *bytes, size_t length, size_t *count) {
+static bool decode_utf8(const unsigned char *bytes, size_t length, size_t *count, uint32_t *value) {
     if (length == 0U) return false;
     unsigned char first = bytes[0];
     uint32_t codepoint;
     size_t needed;
     if (first < 0x80U) {
         *count = 1U;
+        *value = first;
         return true;
     }
     if (first >= 0xc2U && first <= 0xdfU) {
@@ -164,42 +160,40 @@ static bool valid_utf8_sequence(const unsigned char *bytes, size_t length, size_
     if ((needed == 3U && codepoint < 0x800U) || (needed == 4U && codepoint < 0x10000U) ||
         (codepoint >= 0xd800U && codepoint <= 0xdfffU) || codepoint > 0x10ffffU) return false;
     *count = needed;
+    *value = codepoint;
     return true;
 }
 
-static void builder_json_bytes(
-    struct log_builder *builder,
-    const unsigned char *bytes,
-    size_t length) {
-    builder_raw(builder, "\"");
+// Keep each record on one line, including in Unicode-aware log viewers.
+static void builder_message(
+    struct log_builder *builder, const unsigned char *bytes, size_t length) {
     size_t index = 0U;
     while (index < length && builder->result == ASTERISKD_LOG_OK) {
-        unsigned char ch = bytes[index];
-        switch (ch) {
-            case '"': builder_raw(builder, "\\\""); ++index; continue;
-            case '\\': builder_raw(builder, "\\\\"); ++index; continue;
-            case '\b': builder_raw(builder, "\\b"); ++index; continue;
-            case '\f': builder_raw(builder, "\\f"); ++index; continue;
-            case '\n': builder_raw(builder, "\\n"); ++index; continue;
-            case '\r': builder_raw(builder, "\\r"); ++index; continue;
-            case '\t': builder_raw(builder, "\\t"); ++index; continue;
-            default: break;
-        }
-        if (ch < 0x20U || ch == 0x7fU) {
-            builder_format(builder, "\\u%04x", (unsigned int)ch);
+        size_t count;
+        uint32_t ch;
+        if (!decode_utf8(bytes + index, length - index, &count, &ch)) {
+            builder_raw(builder, "\\ufffd");
             ++index;
             continue;
         }
-        size_t count;
-        if (valid_utf8_sequence(bytes + index, length - index, &count)) {
-            builder_bytes(builder, bytes + index, count);
-            index += count;
-        } else {
-            builder_raw(builder, "\\ufffd");
-            ++index;
+        switch (ch) {
+            case '\n':
+                builder_raw(builder, "\\n");
+                break;
+            case '\r':
+                builder_raw(builder, "\\r");
+                break;
+            case '\t':
+                builder_raw(builder, "\\t");
+                break;
+            default:
+                if (ch < 0x20U || (ch >= 0x7fU && ch <= 0x9fU) || ch == 0x2028U || ch == 0x2029U)
+                    builder_format(builder, "\\u%04x", (unsigned int)ch);
+                else
+                    builder_bytes(builder, bytes + index, count);
         }
+        index += count;
     }
-    builder_raw(builder, "\"");
 }
 
 static int redact_bytes(
@@ -270,8 +264,7 @@ static bool local_time_valid(const struct asteriskd_local_time *value) {
     return value->year >= 1970 && value->year <= 9999 && value->month >= 1 && value->month <= 12 &&
         value->day >= 1 && value->day <= 31 && value->hour >= 0 && value->hour <= 23 &&
         value->minute >= 0 && value->minute <= 59 && value->second >= 0 && value->second <= 60 &&
-        value->millisecond >= 0 && value->millisecond <= 999 &&
-        value->utc_offset_minutes >= -1439 && value->utc_offset_minutes <= 1439;
+        value->millisecond >= 0 && value->millisecond <= 999;
 }
 
 static int system_local_time(struct asteriskd_local_time *out) {
@@ -283,7 +276,6 @@ static int system_local_time(struct asteriskd_local_time *out) {
     if (clock_gettime(CLOCK_REALTIME, &now) != 0) return -1;
     struct tm local;
     if (localtime_r(&now.tv_sec, &local) == NULL) return -1;
-    int offset = (int)(local.tm_gmtoff / 60);
     *out = (struct asteriskd_local_time){
         .year = local.tm_year + 1900,
         .month = local.tm_mon + 1,
@@ -292,7 +284,6 @@ static int system_local_time(struct asteriskd_local_time *out) {
         .minute = local.tm_min,
         .second = local.tm_sec,
         .millisecond = (int)(now.tv_nsec / 1000000L),
-        .utc_offset_minutes = offset,
     };
     return 0;
 #endif
@@ -612,7 +603,7 @@ static int log_open_with_backend(
     if (open_log_path(
             path, false, file_backend, file_context, &fd, &parent_fd,
             NULL, 0U) != ASTERISKD_LOG_OK) {
-        asteriskd_error_format(error, error_size, "open structured log failed");
+        asteriskd_error_format(error, error_size, "open supervisor log failed");
         return ASTERISKD_LOG_IO;
     }
     logger->fd = fd;
@@ -643,7 +634,8 @@ int asteriskd_log_open(
         memset(logger, 0, sizeof(*logger));
         logger->fd = -1;
     }
-    asteriskd_error_format(error, error_size, "real structured log requires Linux; use injected host backend");
+    asteriskd_error_format(
+        error, error_size, "real supervisor log requires Linux; use injected host backend");
     return ASTERISKD_LOG_IO;
 #else
     return log_open_with_backend(
@@ -671,11 +663,8 @@ static int logger_write_all(struct asteriskd_logger *logger, const char *bytes, 
     return ASTERISKD_LOG_OK;
 }
 
-static int write_log_object(
-    struct asteriskd_logger *logger,
-    enum asteriskd_log_level level,
-    enum asteriskd_component component,
-    enum asteriskd_log_event event,
+static int write_log_line(struct asteriskd_logger *logger, enum asteriskd_log_level level,
+    enum asteriskd_component component, enum asteriskd_log_event event,
     const unsigned char *message, size_t message_length) {
     if (!logger || !logger->opened || level < 0 || level >= ASTERISKD_LOG_LEVEL_COUNT ||
         component < 0 || component >= ASTERISKD_COMPONENT_COUNT ||
@@ -697,18 +686,12 @@ static int write_log_object(
         logger->failed = true;
         return ASTERISKD_LOG_IO;
     }
-    int offset = now.utc_offset_minutes;
-    char sign = offset < 0 ? '-' : '+';
-    unsigned int magnitude = (unsigned int)(offset < 0 ? -offset : offset);
     struct log_builder builder = {.result = ASTERISKD_LOG_OK};
-    builder_format(&builder,
-        "{\"timestamp\":\"%04d-%02d-%02dT%02d:%02d:%02d.%03d%c%02u:%02u\",\"level\":\"%s\"," 
-        "\"component\":\"%s\",\"event\":\"%s\",\"stream\":",
-        now.year, now.month, now.day, now.hour, now.minute, now.second, now.millisecond,
-        sign, magnitude / 60U, magnitude % 60U, level_names[level], asteriskd_component_names[component], event_names[event]);
-    builder_raw(&builder, "null,\"message\":");
-    builder_json_bytes(&builder, message, message_length);
-    builder_raw(&builder, ",\"truncated\":false}\n");
+    builder_format(&builder, "%04d-%02d-%02d %02d:%02d:%02d.%03d [%s] [%s] ", now.year, now.month,
+        now.day, now.hour, now.minute, now.second, now.millisecond, level_names[level],
+        asteriskd_component_names[component]);
+    builder_message(&builder, message, message_length);
+    builder_raw(&builder, "\n");
     free(redacted);
     if (builder.result != ASTERISKD_LOG_OK) {
         free(builder.bytes);
@@ -726,8 +709,8 @@ int asteriskd_log_line(
     enum asteriskd_log_event event,
     const char *message) {
     if (message == NULL) return ASTERISKD_LOG_INVALID;
-    return write_log_object(logger, level, component, event,
-        (const unsigned char *)message, strlen(message));
+    return write_log_line(
+        logger, level, component, event, (const unsigned char *)message, strlen(message));
 }
 
 #ifndef _WIN32

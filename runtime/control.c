@@ -77,12 +77,17 @@ static int control_system_accept(void *context, int listener, int *fd, uint32_t 
     return ASTERISKD_CONTROL_BACKEND_OK;
 }
 
-static int control_system_io_error(const char *operation) {
+static void control_log_io_error(const char *operation, int error) {
     int saved_errno = errno;
-    char message[128U];
-    (void)snprintf(message, sizeof(message), "control I/O failed: operation=%s errno=%d", operation, saved_errno);
+    char message[192U];
+    (void)snprintf(message, sizeof(message), "Control I/O failed | operation=%s | errno=%d (%s)",
+        operation, error, strerror(error));
     asteriskd_log_stderr(ASTERISKD_LOG_LEVEL_WARNING, ASTERISKD_COMPONENT_CONTROL, message);
     errno = saved_errno;
+}
+
+static int control_system_io_error(const char *operation) {
+    control_log_io_error(operation, errno);
     return ASTERISKD_CONTROL_BACKEND_ERROR;
 }
 
@@ -1481,7 +1486,8 @@ static enum asteriskd_control_client_result control_request_with_backend(
                     : ASTERISKD_CONTROL_CLIENT_PROTOCOL_ERROR;
             if (result != ASTERISKD_CONTROL_CLIENT_OK) {
                 char message[128U];
-                (void)snprintf(message, sizeof(message), "control stream ended unexpectedly: initial=%d partial_bytes=%zu",
+                (void)snprintf(message, sizeof(message),
+                    "Control stream ended unexpectedly | initial_received=%d | partial_bytes=%zu",
                     initial_received ? 1 : 0, line_length);
                 asteriskd_log_stderr(ASTERISKD_LOG_LEVEL_WARNING, ASTERISKD_COMPONENT_CONTROL, message);
             }
@@ -1644,9 +1650,7 @@ static enum asteriskd_control_connect_result control_system_finish_connect(
     }
     if (length != sizeof(error)) return ASTERISKD_CONTROL_CONNECT_ERROR;
     if (control_system_connect_result(error) == ASTERISKD_CONTROL_CONNECT_ERROR) {
-        char message[128U];
-        (void)snprintf(message, sizeof(message), "control I/O failed: operation=finish_connect errno=%d", error);
-        asteriskd_log_stderr(ASTERISKD_LOG_LEVEL_WARNING, ASTERISKD_COMPONENT_CONTROL, message);
+        control_log_io_error("finish_connect", error);
     }
     return control_system_connect_result(error);
 }
@@ -1875,9 +1879,10 @@ static int control_cli_run_control(
     if (result != ASTERISKD_CONTROL_CLIENT_ABSENT) {
         char diagnostic[160U];
         int length = snprintf(diagnostic, sizeof(diagnostic),
-            "control request failed: request=%s result=%s lines=%zu", request_id,
-            result == ASTERISKD_CONTROL_CLIENT_TIMEOUT ? "timeout" :
-                result == ASTERISKD_CONTROL_CLIENT_IO_ERROR ? "io_error" : "protocol_error",
+            "Control request failed | request=%s | result=%s | lines=%zu", request_id,
+            result == ASTERISKD_CONTROL_CLIENT_TIMEOUT        ? "timeout"
+                : result == ASTERISKD_CONTROL_CLIENT_IO_ERROR ? "io_error"
+                                                              : "protocol_error",
             sink.lines);
         if (length > 0 && (size_t)length < sizeof(diagnostic)) {
             asteriskd_log_diagnostic(ASTERISKD_LOG_LEVEL_WARNING, ASTERISKD_COMPONENT_CONTROL,

@@ -1173,7 +1173,7 @@ int asteriskd_process_spawn_system(
     } else if (spec->output_mode == ASTERISKD_PROCESS_OUTPUT_APPEND_CORE_LOG) {
         if (system_spawn_prepare_logs(
                 spec, &output_fd, child, error, error_size) != ASTERISKD_LOG_OK) {
-            goto spawn_failed;
+            goto spawn_cleanup;
         }
     } else {
         output_fd = open("/dev/null", O_WRONLY | O_CLOEXEC);
@@ -1241,12 +1241,15 @@ int asteriskd_process_spawn_system(
 #endif
     return 0;
 
-spawn_failed:
+spawn_failed: {
+    int saved_errno = errno;
+    asteriskd_error_format(error, error_size, "errno=%d (%s)", saved_errno, strerror(saved_errno));
+}
+spawn_cleanup:
     system_spawn_close_pipe(stdout_pipe);
     system_spawn_close_pipe(stderr_pipe);
     system_spawn_close_pipe(status_pipe);
     system_spawn_close_fd(&output_fd);
-    asteriskd_error_copy(error, error_size, "process spawn failed");
     return ASTERISKD_CONFIG_IO;
 #else
     asteriskd_error_copy(error, error_size, "system process spawn is unavailable");

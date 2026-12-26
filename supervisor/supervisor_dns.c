@@ -117,7 +117,7 @@ static int system_dns_startup_failed(
     }
     char message[320U];
     int written = snprintf(message, sizeof(message),
-        "DNS enhancement startup failed: stage=%s phase=%d op=%u result=%" PRIu32 " reason=%s",
+        "DNS enhancement startup failed | stage=%s | phase=%d | op=%u | result=%" PRIu32 " | %s",
         stage, (int)system->dns.snapshot.phase, (unsigned)system->dns.opcode, system->dns.result,
         system->dns.snapshot.reason[0] ? system->dns.snapshot.reason
                                        : "runtime wait or command setup failed");
@@ -154,11 +154,12 @@ int asteriskd_supervisor_dns_prepare(struct asteriskd_system_supervisor *system)
             char message[256];
             if (draining)
                 snprintf(message, sizeof(message),
-                    "DNS prepare waiting for previous cycle to drain: %s",
-                    system->dns.snapshot.reason);
+                    "DNS preparation waiting for previous cycle to drain%s%s",
+                    system->dns.snapshot.reason[0] ? " | " : "", system->dns.snapshot.reason);
             else
-                snprintf(message, sizeof(message), "DNS prepare transient failure: attempt=%u %s",
-                    attempt + 1, system->dns.snapshot.reason);
+                snprintf(message, sizeof(message),
+                    "Transient DNS preparation failure | attempt=%u%s%s", attempt + 1,
+                    system->dns.snapshot.reason[0] ? " | " : "", system->dns.snapshot.reason);
             (void)asteriskd_log_line(&system->logger, ASTERISKD_LOG_LEVEL_WARNING,
                 ASTERISKD_COMPONENT_NETWORK, ASTERISKD_LOG_EVENT_DIAGNOSTIC, message);
             drain_logged = drain_logged || draining;
@@ -351,7 +352,7 @@ int asteriskd_supervisor_dns_verify_startup(struct asteriskd_system_supervisor *
         int activated = system_dns_exchange(system, ASTERISKD_DNS_OP_ACTIVATE);
         if (activated <= 0) return activated;
         asteriskd_log_stderr(ASTERISKD_LOG_LEVEL_INFO, ASTERISKD_COMPONENT_NETWORK,
-            "DNS topology changed during startup; draining and preparing a fresh snapshot");
+            "DNS topology changed during startup | Draining and refreshing snapshot");
         while (asteriskd_dns_monotime() < until) {
             if (system_dns_exchange(system, ASTERISKD_DNS_OP_RELEASE) != 0) return -1;
             if (system->dns.snapshot.phase == ASTERISKD_DNS_PHASE_INACTIVE && !system->dns.retained)

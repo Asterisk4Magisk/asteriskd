@@ -46,16 +46,20 @@ static int system_prepare_session(void) {
     if (getpgrp() == getpid()) {
         pid_t pid = fork();
         if (pid < 0) {
-            char message[96U];
-            (void)snprintf(message, sizeof(message), "supervisor fork failed: errno=%d", errno);
+            int error = errno;
+            char message[192U];
+            (void)snprintf(message, sizeof(message), "Supervisor fork failed | errno=%d (%s)",
+                error, strerror(error));
             asteriskd_log_stderr(ASTERISKD_LOG_LEVEL_ERROR, ASTERISKD_COMPONENT_RUNTIME, message);
             return -1;
         }
         if (pid > 0) return 1;
     }
     if (setsid() < 0) {
-        char message[96U];
-        (void)snprintf(message, sizeof(message), "supervisor setsid failed: errno=%d", errno);
+        int error = errno;
+        char message[192U];
+        (void)snprintf(message, sizeof(message), "Supervisor setsid failed | errno=%d (%s)", error,
+            strerror(error));
         asteriskd_log_stderr(ASTERISKD_LOG_LEVEL_ERROR, ASTERISKD_COMPONENT_RUNTIME, message);
         return -1;
     }
@@ -63,13 +67,14 @@ static int system_prepare_session(void) {
     return 0;
 }
 
-static void system_log_early_result(const char *mode, int status,
-    bool has_result, const struct asteriskd_control_result *result) {
+static void system_log_early_result(const char *command, int status, bool has_result,
+    const struct asteriskd_control_result *result) {
     if (!has_result) return;
     char message[384U];
-    (void)snprintf(message, sizeof(message), "supervisor exited before ready: mode=%s status=%d code=%d detail=%.256s",
-        mode, status, (int)result->code,
-        result->has_message && result->message != NULL ? result->message : "unavailable");
+    const char *detail = result->has_message ? result->message : NULL;
+    (void)snprintf(message, sizeof(message),
+        "Supervisor exited before ready | command=%s | status=%d | code=%d%s%.256s", command,
+        status, (int)result->code, detail && *detail ? " | " : "", detail ? detail : "");
     asteriskd_log_stderr(status == 0 ? ASTERISKD_LOG_LEVEL_INFO : ASTERISKD_LOG_LEVEL_ERROR,
         ASTERISKD_COMPONENT_RUNTIME, message);
 }
@@ -82,8 +87,6 @@ static int system_run_start(
     (void)context;
     int session = system_prepare_session();
     if (session != 0) return session < 0 ? -1 : 0;
-    asteriskd_log_stderr(ASTERISKD_LOG_LEVEL_INFO, ASTERISKD_COMPONENT_RUNTIME,
-        "entering supervisor runtime: mode=start");
     int status = asteriskd_runtime_start_system(
         config_path, has_early_result, early_result);
     system_log_early_result("start", status, *has_early_result, early_result);
@@ -98,8 +101,6 @@ static int system_run_monitor(
     (void)context;
     int session = system_prepare_session();
     if (session != 0) return session < 0 ? -1 : 0;
-    asteriskd_log_stderr(ASTERISKD_LOG_LEVEL_INFO, ASTERISKD_COMPONENT_RUNTIME,
-        "entering supervisor runtime: mode=monitor");
     int status = asteriskd_runtime_monitor_system(
         config_path, has_early_result, early_result);
     system_log_early_result("monitor", status, *has_early_result, early_result);
@@ -114,8 +115,6 @@ static int system_run_boot(
     (void)context;
     int session = system_prepare_session();
     if (session != 0) return session < 0 ? -1 : 0;
-    asteriskd_log_stderr(ASTERISKD_LOG_LEVEL_INFO, ASTERISKD_COMPONENT_RUNTIME,
-        "entering supervisor runtime: mode=boot");
     int status = asteriskd_runtime_boot_system(
         config_path, has_early_result, early_result);
     system_log_early_result("boot", status, *has_early_result, early_result);

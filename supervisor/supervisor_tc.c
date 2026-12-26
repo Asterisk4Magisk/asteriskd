@@ -141,8 +141,8 @@ int asteriskd_supervisor_tc_netlink_dispatch(
     struct asteriskd_system_supervisor *system, short ready) {
     if ((ready & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
         char message[96U];
-        int written = snprintf(message, sizeof(message),
-            "TC netlink poll failed: revents=0x%x", (unsigned short)ready);
+        int written = snprintf(message, sizeof(message), "TC netlink poll failed | revents=0x%x",
+            (unsigned short)ready);
         if (asteriskd_supervisor_message_fit(message, sizeof(message), written)) {
             (void)asteriskd_log_line(&system->logger, ASTERISKD_LOG_LEVEL_ERROR,
                 ASTERISKD_COMPONENT_RULES, ASTERISKD_LOG_EVENT_DIAGNOSTIC, message);
@@ -198,14 +198,13 @@ int asteriskd_supervisor_tc_netlink_dispatch(
                 (size_t)received >= NLMSG_HDRLEN + sizeof(kernel_error)) {
                 memcpy(&kernel_error, buffer + NLMSG_HDRLEN, sizeof(kernel_error));
             }
-            char message[256U];
+            char message[352U];
             int written = snprintf(message, sizeof(message),
-                "TC netlink decode failed: query=%u bytes=%zd type=%u flags=0x%x"
-                " sequence=%" PRIu32 " pid=%" PRIu32 " kernelError=%" PRId32
-                " detail=%s", (unsigned)system->tc_netlink_query, received,
-                (unsigned)first.nlmsg_type, (unsigned)first.nlmsg_flags,
-                first.nlmsg_seq, first.nlmsg_pid, kernel_error,
-                error[0] == '\0' ? "unavailable" : error);
+                "TC netlink decode failed | query=%u | bytes=%zd | type=%u | flags=0x%x"
+                " | sequence=%" PRIu32 " | pid=%" PRIu32 " | kernel_error=%" PRId32 "%s%s",
+                (unsigned)system->tc_netlink_query, received, (unsigned)first.nlmsg_type,
+                (unsigned)first.nlmsg_flags, first.nlmsg_seq, first.nlmsg_pid, kernel_error,
+                error[0] ? " | " : "", error);
             if (asteriskd_supervisor_message_fit(message, sizeof(message), written)) {
                 (void)asteriskd_log_line(&system->logger, ASTERISKD_LOG_LEVEL_ERROR,
                     ASTERISKD_COMPONENT_RULES, ASTERISKD_LOG_EVENT_DIAGNOSTIC, message);

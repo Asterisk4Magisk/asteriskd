@@ -650,7 +650,7 @@ static int system_reconcile_tc_filter_failure(
     const char *direction, const char *stage) {
     char detail[160U];
     (void)snprintf(detail, sizeof(detail),
-        "owned TC filter cleanup incomplete: interface=%s direction=%s stage=%s",
+        "Owned TC filter cleanup incomplete | interface=%s | direction=%s | stage=%s",
         interface_name, direction, stage);
     asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_RULES, detail);
     return -1;
@@ -723,8 +723,10 @@ static int system_reconcile_tc_filters(
     // The sysfs network class also contains attributes such as bonding_masters.
     struct if_nameindex *interfaces = if_nameindex();
     if (interfaces == NULL) {
-        char detail[96U];
-        (void)snprintf(detail, sizeof(detail), "TC interface enumeration failed: errno=%d", errno);
+        int saved = errno;
+        char detail[160U];
+        (void)snprintf(detail, sizeof(detail), "TC interface enumeration failed | errno=%d (%s)",
+            saved, strerror(saved));
         asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_RULES, detail);
         return -1;
     }
@@ -846,9 +848,11 @@ static void system_reconcile_warn(struct asteriskd_system_supervisor *system,
     };
     char message[384U];
     (void)snprintf(message, sizeof(message),
-        "owned resource cleanup incomplete; continuing: phase=%s detail=%.256s",
+        "Owned resource cleanup incomplete | phase=%s | %.256s",
         phase >= ASTERISKD_RECONCILE_QUIESCE && phase <= ASTERISKD_RECONCILE_PHASE_COUNT
-            ? names[phase] : "invalid", detail);
+            ? names[phase]
+            : "invalid",
+        detail);
     (void)asteriskd_log_line(&system->logger, ASTERISKD_LOG_LEVEL_WARNING,
         ASTERISKD_COMPONENT_RULES, ASTERISKD_LOG_EVENT_DIAGNOSTIC, message);
 }

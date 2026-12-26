@@ -186,7 +186,7 @@ static int system_service_wifi_reconcile(
     if (asteriskd_wifi_monitor_take_reconcile(&system->wifi_monitor, now,
             &transition, &identity, &has_transition, error, sizeof(error)) != 0) {
         asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_NETWORK,
-            error[0] ? error : "WiFi association reconcile failed");
+            error[0] ? error : "Wi-Fi association reconciliation failed");
         return -1;
     }
     if (has_transition) {
@@ -523,6 +523,7 @@ static int system_runtime_dispatch(void *opaque, const struct asteriskd_poll_sou
         }
     } else if (source->kind == ASTERISKD_POLL_SLEEP_WAKE) {
         system->sleep.wake = true;
+        if (system->sleep.frozen) delta->flags |= ASTERISKD_DELTA_SLEEP_WAKE;
         if (ready & (POLLERR | POLLHUP | POLLNVAL)) system->power_failed = true;
     } else if (source->kind == ASTERISKD_POLL_BINDER) {
         bool lost = (ready & (POLLERR | POLLHUP | POLLNVAL)) || asteriskd_binder_dispatch() != 0;
@@ -647,41 +648,95 @@ static int system_effect_save(
     return asteriskd_state_store_save(&system->store, state, error, sizeof(error));
 }
 
+static const char *system_signal_name(int number) {
+    static const char *const names[] = {
+        [SIGHUP] = "SIGHUP",
+        [SIGINT] = "SIGINT",
+        [SIGQUIT] = "SIGQUIT",
+        [SIGILL] = "SIGILL",
+        [SIGTRAP] = "SIGTRAP",
+        [SIGABRT] = "SIGABRT",
+        [SIGBUS] = "SIGBUS",
+        [SIGFPE] = "SIGFPE",
+        [SIGKILL] = "SIGKILL",
+        [SIGSEGV] = "SIGSEGV",
+        [SIGPIPE] = "SIGPIPE",
+        [SIGALRM] = "SIGALRM",
+        [SIGTERM] = "SIGTERM",
+        [SIGSYS] = "SIGSYS",
+    };
+    if ((size_t)number < sizeof(names) / sizeof(names[0]) && names[number]) return names[number];
+    return strsignal(number);
+}
+
+static void system_log_service_failure(
+    struct asteriskd_system_supervisor *system, const struct asteriskd_control_error *details) {
+    char message[384U];
+    int written;
+    if (details->code == ASTERISKD_FAILURE_CHILD_EXITED) {
+        const char *child = details->component == ASTERISKD_COMPONENT_CORE ? "Core" : "Helper";
+        if (details->has_signal) {
+            const char *name = system_signal_name(details->signal);
+            written = snprintf(message, sizeof(message), "%s exited unexpectedly | signal=%d%s%s%s",
+                child, details->signal, name ? " (" : "", name ? name : "", name ? ")" : "");
+        } else {
+            written = snprintf(message, sizeof(message), "%s exited unexpectedly | exit_code=%d",
+                child, details->exit_code);
+        }
+    } else {
+        size_t length = details->message ? details->message_length : 0;
+        written = snprintf(message, sizeof(message), "Service failed | code=%s%s%.*s",
+            asteriskd_failure_code_name(details->code), length ? " | " : "",
+            (int)(length < 256U ? length : 256U), details->message ? details->message : "");
+    }
+    if (asteriskd_supervisor_message_fit(message, sizeof(message), written)) {
+        (void)asteriskd_log_line(&system->logger, ASTERISKD_LOG_LEVEL_ERROR, details->component,
+            ASTERISKD_LOG_EVENT_DIAGNOSTIC, message);
+    }
+}
+
+static void system_log_running(
+    struct asteriskd_system_supervisor *system, const struct asteriskd_control_snapshot *snapshot) {
+    // A fresh cycle sets service_running before supervision. A pause clears it until resume.
+    char summary[160U];
+    const char *message = "Service resumed";
+    if (system->service_running) {
+        bool sleep_enabled =
+            system->power && !system->power_failed && !asteriskd_power_dead(system->power);
+        int written = snprintf(summary, sizeof(summary),
+            "Service running | core=%s | mode=%s | IPv6=%s | deep_sleep=%s",
+            asteriskd_core_names[snapshot->core_type], asteriskd_mode_name(snapshot->mode),
+            snapshot->network.ipv6_enabled ? "on" : "off", sleep_enabled ? "on" : "off");
+        if (!asteriskd_supervisor_message_fit(summary, sizeof(summary), written)) return;
+        message = summary;
+    }
+    (void)asteriskd_log_line(&system->logger, ASTERISKD_LOG_LEVEL_INFO, ASTERISKD_COMPONENT_RUNTIME,
+        ASTERISKD_LOG_EVENT_RUNNING, message);
+}
+
 static int system_effect_event(void *opaque, enum asteriskd_control_event_type type,
     const struct asteriskd_control_snapshot *snapshot,
     const struct asteriskd_control_error *details, bool has_details) {
     struct asteriskd_system_supervisor *system = opaque;
     int64_t now = 0;
     if (has_details != (details != NULL) || asteriskd_supervisor_runtime_clock(system, &now) != 0) return -1;
-    if (type == ASTERISKD_CONTROL_EVENT_RUNNING || type == ASTERISKD_CONTROL_EVENT_PAUSED) {
-        system->service_running = type == ASTERISKD_CONTROL_EVENT_RUNNING;
+    if (type == ASTERISKD_CONTROL_EVENT_RUNNING) {
+        system_log_running(system, snapshot);
+        system->service_running = true;
+    } else if (type == ASTERISKD_CONTROL_EVENT_PAUSED) {
+        system->service_running = false;
+        (void)asteriskd_log_line(&system->logger, ASTERISKD_LOG_LEVEL_INFO,
+            ASTERISKD_COMPONENT_RUNTIME, ASTERISKD_LOG_EVENT_DIAGNOSTIC, "Service paused");
     } else if (type == ASTERISKD_CONTROL_EVENT_STOPPED) {
         // Once STOPPED is visible, a new automatic edge may start a new cycle.
         system->service_running = false;
         system->manual_stop_pending = false;
-    }
-    if (details != NULL && (type == ASTERISKD_CONTROL_EVENT_FAILED ||
-            type == ASTERISKD_CONTROL_EVENT_CORE_EXITED ||
+        (void)asteriskd_log_line(&system->logger, ASTERISKD_LOG_LEVEL_INFO,
+            ASTERISKD_COMPONENT_RUNTIME, ASTERISKD_LOG_EVENT_STOPPED, "Service stopped");
+    } else if (details != NULL &&
+        (type == ASTERISKD_CONTROL_EVENT_FAILED || type == ASTERISKD_CONTROL_EVENT_CORE_EXITED ||
             type == ASTERISKD_CONTROL_EVENT_HELPER_FAILED)) {
-        char exit_text[24U] = "none";
-        if (details->has_exit_code) {
-            (void)snprintf(exit_text, sizeof(exit_text), "%d", details->exit_code);
-        }
-        char signal_text[24U] = "none";
-        if (details->has_signal) {
-            (void)snprintf(signal_text, sizeof(signal_text), "%d", details->signal);
-        }
-        char message[384U];
-        int written = snprintf(message, sizeof(message),
-            "service failed: code=%s exitCode=%s signal=%s message=%.*s",
-            asteriskd_failure_code_name(details->code), exit_text, signal_text,
-            details->message == NULL ? 0 : (int)(details->message_length < 256U
-                ? details->message_length : 256U),
-            details->message == NULL ? "" : details->message);
-        if (asteriskd_supervisor_message_fit(message, sizeof(message), written)) {
-            (void)asteriskd_log_line(&system->logger, ASTERISKD_LOG_LEVEL_ERROR,
-                details->component, ASTERISKD_LOG_EVENT_DIAGNOSTIC, message);
-        }
+        system_log_service_failure(system, details);
     }
     // CORE_EXITED and HELPER_FAILED are always followed by STOPPED, which notifies.
     if ((type == ASTERISKD_CONTROL_EVENT_RUNNING || type == ASTERISKD_CONTROL_EVENT_PAUSED ||
@@ -689,7 +744,7 @@ static int system_effect_event(void *opaque, enum asteriskd_control_event_type t
         asteriskd_supervisor_notify_runtime_event(&system->loaded_config.config) != 0) {
         (void)asteriskd_log_line(&system->logger, ASTERISKD_LOG_LEVEL_WARNING,
             ASTERISKD_COMPONENT_RUNTIME, ASTERISKD_LOG_EVENT_DIAGNOSTIC,
-            "runtime event receiver notify failed");
+            "Failed to notify runtime event receiver");
     }
     return asteriskd_control_server_publish_event(
         system->control, type, snapshot, details,
@@ -717,23 +772,20 @@ static int system_core_start_failed(
         .detail = detail,
     };
     char message[512U];
-    if (asteriskd_core_start_diagnostic_format(
-            &diagnostic, message, sizeof(message)) == ASTERISKD_LOG_OK) {
-        int log_result = asteriskd_log_line(&system->logger, ASTERISKD_LOG_LEVEL_ERROR,
-            ASTERISKD_COMPONENT_RUNTIME, ASTERISKD_LOG_EVENT_DIAGNOSTIC, message);
-        if (log_result != ASTERISKD_LOG_OK) {
-            (void)fprintf(stderr, "%s structuredLogResult=%d\n", message, log_result);
-            (void)fflush(stderr);
+    int log_result = asteriskd_core_start_diagnostic_format(&diagnostic, message, sizeof(message));
+    if (log_result == ASTERISKD_LOG_OK) {
+        log_result = asteriskd_log_line(&system->logger, ASTERISKD_LOG_LEVEL_ERROR,
+            ASTERISKD_COMPONENT_CORE, ASTERISKD_LOG_EVENT_DIAGNOSTIC, message);
+    }
+    if (log_result != ASTERISKD_LOG_OK) {
+        // stderr can share the log file but has no configured secret to redact.
+        char reason[48];
+        (void)snprintf(reason, sizeof(reason), "log_result=%d", log_result);
+        diagnostic.detail = reason;
+        if (asteriskd_core_start_diagnostic_format(&diagnostic, message, sizeof(message)) ==
+            ASTERISKD_LOG_OK) {
+            asteriskd_log_stderr(ASTERISKD_LOG_LEVEL_ERROR, ASTERISKD_COMPONENT_CORE, message);
         }
-    } else {
-        (void)fprintf(stderr,
-            "core start failed: stage=diagnostic-format setupComplete=%d setupFatal=%d "
-            "setupErrno=%d reaped=%d detail=formatting-failed\n",
-            system->core_setup.complete ? 1 : 0,
-            system->core_setup.fatal ? 1 : 0,
-            system->core_setup.fatal_error_number,
-            system->core_reaped ? 1 : 0);
-        (void)fflush(stderr);
     }
     return -1;
 }
@@ -767,7 +819,7 @@ static int system_effect_start_core(
         &system->core_spec, &system->core_process, error, sizeof(error));
     if (system->core_process.access_log_error[0] != '\0') {
         char message[256U];
-        asteriskd_error_format(message, sizeof(message), "failed to prepare Xray access.log: %s",
+        asteriskd_error_format(message, sizeof(message), "Xray access log setup failed | %s",
             system->core_process.access_log_error);
         (void)asteriskd_log_line(&system->logger, ASTERISKD_LOG_LEVEL_WARNING,
             ASTERISKD_COMPONENT_CORE, ASTERISKD_LOG_EVENT_DIAGNOSTIC, message);
@@ -853,9 +905,8 @@ static void system_log_readiness_failure(struct asteriskd_system_supervisor *sys
     }
     char message[256U];
     int written = snprintf(message, sizeof(message),
-        "%s readiness failed: result=%s mode=%s target=%s timeoutMs=%" PRIu32,
-        role == ASTERISKD_CHILD_CORE ? "core" : "helper",
-        system_readiness_result_name(result),
+        "%s readiness failed | result=%s | mode=%s | target=%s | timeout_ms=%" PRIu32,
+        role == ASTERISKD_CHILD_CORE ? "Core" : "Helper", system_readiness_result_name(result),
         asteriskd_mode_name(system->loaded_config.config.mode), target,
         system->loaded_config.config.readiness_timeout_milliseconds);
     if (asteriskd_supervisor_message_fit(message, sizeof(message), written)) {
@@ -898,9 +949,8 @@ static const struct asteriskd_tun_compat_paths system_tun_compatibility_paths = 
 static int system_tun_compatibility_log(
     struct asteriskd_system_supervisor *system, const char *operation, const char *detail) {
     char message[384U];
-    int written = snprintf(message, sizeof(message),
-        "TUN compatibility path %s failed: %s", operation,
-        detail != NULL && detail[0] != '\0' ? detail : "unknown error");
+    int written = snprintf(message, sizeof(message), "TUN compatibility path %s failed | %s",
+        operation, detail != NULL && detail[0] != '\0' ? detail : "unknown error");
     if (asteriskd_supervisor_message_fit(message, sizeof(message), written)) {
         (void)asteriskd_log_line(&system->logger, ASTERISKD_LOG_LEVEL_ERROR,
             ASTERISKD_COMPONENT_HELPER, ASTERISKD_LOG_EVENT_DIAGNOSTIC, message);
@@ -944,8 +994,14 @@ int asteriskd_supervisor_start_helper_process(
             &system->readiness_backend, &system->stop_backend) != 0 ||
         asteriskd_readiness_preflight(&system->loaded_config.config,
             ASTERISKD_CHILD_HELPER, &system->readiness_backend) != 0) return -1;
-    if (asteriskd_process_spawn_system(&system->helper_launch.process,
-            &system->helper_process, error, sizeof(error)) != 0) return -1;
+    if (asteriskd_process_spawn_system(
+            &system->helper_launch.process, &system->helper_process, error, sizeof(error)) != 0) {
+        char message[320U];
+        asteriskd_error_format(message, sizeof(message), "Helper startup failed | stage=spawn%s%s",
+            error[0] ? " | " : "", error);
+        asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_HELPER, message);
+        return -1;
+    }
     system->helper_spawned = true;
     asteriskd_child_setup_stream_init(&system->helper_setup);
     int64_t now = 0;
@@ -1046,8 +1102,8 @@ static int system_effect_reconcile(void *opaque, bool *active,
     system->rules_reconciling = false;
     if (failed_stage != NULL) {
         char message[160U];
-        int written = snprintf(message, sizeof(message),
-            "rules reconcile failed: stage=%s", failed_stage);
+        int written = snprintf(
+            message, sizeof(message), "Rule reconciliation failed | stage=%s", failed_stage);
         if (asteriskd_supervisor_message_fit(message, sizeof(message), written)) {
             asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_RULES, message);
         }
@@ -1136,7 +1192,7 @@ static int system_effect_set_children_paused(void *opaque, bool pause) {
     const struct asteriskd_config *config = &system->loaded_config.config;
     uint32_t timeout_ms = config->readiness_timeout_milliseconds;
     if (!system->core_spec.freeze_on_pause || system->core_reaped) goto failed;
-    bool already_stopped = pause && asteriskd_supervisor_sleep_reset(system);
+    bool already_stopped = pause && asteriskd_supervisor_sleep_reset(system, "service_pause");
     if (!already_stopped &&
         asteriskd_supervisor_set_child_paused(
             system, &system->core_identity, &system->core_process, pause, timeout_ms) != 0)
@@ -1152,13 +1208,29 @@ static int system_effect_set_children_paused(void *opaque, bool pause) {
 failed:
     if (!asteriskd_runtime_lifecycle_stop_requested(system->runtime))
         asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_RUNTIME,
-            pause ? "child freeze failed" : "child thaw failed");
+            pause ? "Child freeze failed" : "Child thaw failed");
     return -1;
+}
+
+static void system_stop_summary(
+    const struct asteriskd_stop_role_state *state, const char *role, char *out, size_t size) {
+    if (!state->present) {
+        out[0] = '\0';
+        return;
+    }
+    char wait[96U] = "";
+    if (!state->reaped &&
+        asteriskd_process_wait_state_describe(state->identity.pid, wait, sizeof(wait)) != 0)
+        asteriskd_error_copy(wait, sizeof(wait), "unavailable");
+    asteriskd_error_format(out, size, " | %s=%s%s%s%s%s%s", role,
+        state->term_sent ? "SIGTERM," : "", state->kill_sent ? "SIGKILL," : "",
+        state->signal_failed ? "signal_failed," : "", state->reaped ? "reaped" : "pending",
+        wait[0] ? " | wait=" : "", wait);
 }
 
 static int system_effect_stop_children(
     struct asteriskd_system_supervisor *system, bool include_core, bool include_helper) {
-    if (include_core) (void)asteriskd_supervisor_sleep_reset(system);
+    if (include_core) (void)asteriskd_supervisor_sleep_reset(system, "service_stop");
     const struct asteriskd_child_identity *core =
         include_core && system->core_spawned && !system->core_reaped ? &system->core_identity : NULL;
     const struct asteriskd_child_identity *helper = include_helper &&
@@ -1175,10 +1247,9 @@ static int system_effect_stop_children(
             system->helper_launch_ready ? &system->helper_launch.process : NULL,
             &system->readiness_backend, &system->stop_backend) != 0) {
         char message[160U];
-        int written = snprintf(message, sizeof(message),
-            "child stop failed: stage=prepare coreIdentity=%d helperIdentity=%d",
-            core == NULL ? -1 : system->core_identity_ready ? 1 : 0,
-            helper == NULL ? -1 : system->helper_identity_ready ? 1 : 0);
+        int written = snprintf(message, sizeof(message), "Child stop failed | stage=prepare%s%s",
+            core && !system->core_identity_ready ? " | core_identity=missing" : "",
+            helper && !system->helper_identity_ready ? " | helper_identity=missing" : "");
         if (asteriskd_supervisor_message_fit(message, sizeof(message), written)) {
             asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_RUNTIME, message);
         }
@@ -1199,33 +1270,14 @@ static int system_effect_stop_children(
     bool killed =
         system->stop_coordinator.core.kill_sent || system->stop_coordinator.helper.kill_sent;
     if (system->stop_result != ASTERISKD_STOP_COMPLETE || killed) {
-        const struct asteriskd_stop_role_state *core_state = &system->stop_coordinator.core;
-        const struct asteriskd_stop_role_state *helper_state = &system->stop_coordinator.helper;
-        char core_wait[96U] = "";
-        char helper_wait[96U] = "";
-        if (core_state->present && !core_state->reaped &&
-            asteriskd_process_wait_state_describe(
-                core_state->identity.pid, core_wait, sizeof(core_wait)) != 0) {
-            (void)snprintf(core_wait, sizeof(core_wait), "%s", "unavailable");
-        }
-        if (helper_state->present && !helper_state->reaped &&
-            asteriskd_process_wait_state_describe(
-                helper_state->identity.pid, helper_wait, sizeof(helper_wait)) != 0) {
-            (void)snprintf(helper_wait, sizeof(helper_wait), "%s", "unavailable");
-        }
-        char message[512U];
-        int written = snprintf(message, sizeof(message),
-            "child stop %s: core=present:%d,term:%d,kill:%d,signalFailed:%d,reaped:%d "
-            "helper=present:%d,term:%d,kill:%d,signalFailed:%d,reaped:%d%s%s%s%s",
+        char core_summary[192U], helper_summary[192U], message[448U];
+        system_stop_summary(
+            &system->stop_coordinator.core, "core", core_summary, sizeof(core_summary));
+        system_stop_summary(
+            &system->stop_coordinator.helper, "helper", helper_summary, sizeof(helper_summary));
+        int written = snprintf(message, sizeof(message), "Child stop %s%s%s",
             system->stop_result == ASTERISKD_STOP_COMPLETE ? "required SIGKILL" : "failed",
-            core_state->present ? 1 : 0, core_state->term_sent ? 1 : 0,
-            core_state->kill_sent ? 1 : 0, core_state->signal_failed ? 1 : 0,
-            core_state->reaped ? 1 : 0,
-            helper_state->present ? 1 : 0, helper_state->term_sent ? 1 : 0,
-            helper_state->kill_sent ? 1 : 0, helper_state->signal_failed ? 1 : 0,
-            helper_state->reaped ? 1 : 0,
-            core_wait[0] != '\0' ? " coreWait=" : "", core_wait,
-            helper_wait[0] != '\0' ? " helperWait=" : "", helper_wait);
+            core_summary, helper_summary);
         if (asteriskd_supervisor_message_fit(message, sizeof(message), written)) {
             if (system->stop_result == ASTERISKD_STOP_COMPLETE) {
                 (void)asteriskd_log_line(&system->logger, ASTERISKD_LOG_LEVEL_WARNING,
@@ -1505,7 +1557,7 @@ static void system_child_process_defaults(struct asteriskd_child_process *proces
 }
 
 static void system_runtime_cleanup_cycle(struct asteriskd_system_supervisor *system) {
-    (void)asteriskd_supervisor_sleep_reset(system);
+    (void)asteriskd_supervisor_sleep_reset(system, "service_cleanup");
     asteriskd_dns_close(&system->dns);
     asteriskd_supervisor_rule_batch_destroy(&system->rule_commands);
     asteriskd_supervisor_rule_snapshot_destroy(&system->rule_snapshot);
@@ -1766,7 +1818,7 @@ static int system_runtime_run(const char *config_path, bool initial_start, bool 
             system.service_running = false;
             (void)asteriskd_log_line(&system.logger, ASTERISKD_LOG_LEVEL_INFO,
                 ASTERISKD_COMPONENT_RUNTIME, ASTERISKD_LOG_EVENT_DIAGNOSTIC,
-                "boot start skipped by Wi-Fi connect-stop rule");
+                "Boot startup skipped | Wi-Fi stop rule matched");
         }
     }
     if (service->enabled && service->keyguard.enabled &&
@@ -1830,7 +1882,7 @@ static int system_runtime_run(const char *config_path, bool initial_start, bool 
     asteriskd_control_server_enable_accepting(system.control, true);
     if (system.loaded_config.config.deep_sleep) {
         system.power = asteriskd_power_open();
-        if (!system.power) asteriskd_supervisor_sleep_disable(&system);
+        if (!system.power) asteriskd_supervisor_sleep_disable(&system, "Power monitor unavailable");
     }
     struct asteriskd_runtime_effect_backend effects = system_runtime_effects(&system);
     int status = 0;

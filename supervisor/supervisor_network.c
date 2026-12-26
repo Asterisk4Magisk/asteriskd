@@ -80,7 +80,7 @@ static void system_check_tc_subscription(struct asteriskd_system_supervisor *sys
     if (system->network.groups & ASTERISKD_NETWORK_GROUP_TC) return;
     (void)asteriskd_log_line(&system->logger, ASTERISKD_LOG_LEVEL_WARNING,
         ASTERISKD_COMPONENT_NETWORK, ASTERISKD_LOG_EVENT_CAPABILITY_ADJUSTED,
-        "TC notifications unavailable, continuing without immediate tether checks");
+        "TC notifications unavailable | Immediate tether checks disabled");
 }
 
 int asteriskd_supervisor_effect_open_network(void *opaque) {
@@ -91,8 +91,8 @@ int asteriskd_supervisor_effect_open_network(void *opaque) {
             asteriskd_system_network_backend(), &system->network,
             error, sizeof(error)) != 0) {
         char message[192U];
-        int written = snprintf(message, sizeof(message), "network open failed: detail=%s",
-            error[0] == '\0' ? "unavailable" : error);
+        int written = snprintf(
+            message, sizeof(message), "Network setup failed%s%s", error[0] ? " | " : "", error);
         if (asteriskd_supervisor_message_fit(message, sizeof(message), written)) {
             asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_NETWORK, message);
         }
@@ -127,8 +127,8 @@ static int system_getifaddrs(struct ifaddrs **addresses, char *error, size_t err
         if (getifaddrs(addresses) == 0) return 0;
         int saved = errno;
         if (attempt >= 3U || (saved != EINTR && saved != EAGAIN && saved != ENOBUFS)) {
-            asteriskd_error_format(error, error_size, "getifaddrs failed: errno=%d (%s) attempts=%u",
-                saved, strerror(saved), attempt);
+            asteriskd_error_format(error, error_size,
+                "getifaddrs failed | errno=%d (%s) | attempts=%u", saved, strerror(saved), attempt);
             return -1;
         }
         if (saved != EINTR) {
@@ -170,7 +170,9 @@ static int system_collect_local_address_set(
             ? (const void *)&((const struct sockaddr_in *)entry->ifa_addr)->sin_addr
             : (const void *)&((const struct sockaddr_in6 *)entry->ifa_addr)->sin6_addr;
         if (inet_ntop(native_family, raw, candidate->address, sizeof(candidate->address)) == NULL) {
-            asteriskd_error_format(error, error_size, "inet_ntop failed: errno=%d", errno);
+            int saved = errno;
+            asteriskd_error_format(
+                error, error_size, "inet_ntop failed | errno=%d (%s)", saved, strerror(saved));
             goto done;
         }
     }
@@ -207,7 +209,8 @@ static int system_local_addresses(struct asteriskd_system_supervisor *system,
     if (addresses) freeifaddrs(addresses);
     if (!result) return 0;
     char message[224U];
-    asteriskd_error_format(message, sizeof(message), "local address collection failed: detail=%s", error);
+    asteriskd_error_format(message, sizeof(message), "Local address collection failed%s%s",
+        error[0] ? " | " : "", error);
     asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_NETWORK, message);
     return -1;
 }
@@ -311,8 +314,8 @@ static int system_reconcile_local_bypass_consumer(
             begin_chain, end_chain, rules, rules_length,
             desired, &plan, error, sizeof(error)) != 0) {
         char message[256U];
-        int written = snprintf(message, sizeof(message),
-            "local bypass plan failed: chain=%s detail=%s", consumer_chain, error);
+        int written = snprintf(message, sizeof(message), "Local bypass plan failed | chain=%s | %s",
+            consumer_chain, error);
         if (asteriskd_supervisor_message_fit(message, sizeof(message), written)) {
             (void)asteriskd_log_line(&system->logger, ASTERISKD_LOG_LEVEL_ERROR,
                 ASTERISKD_COMPONENT_RULES, ASTERISKD_LOG_EVENT_DIAGNOSTIC, message);
@@ -400,8 +403,8 @@ int asteriskd_supervisor_reconcile_b2s_local_maps(
                 sets[i], error, sizeof(error))) continue;
         char message[224U];
         asteriskd_error_format(message, sizeof(message),
-            "bpf2socks local address map reconcile failed: family=%s pin=%d detail=%s",
-            i ? "ipv6" : "ipv4", path && object_id, error[0] ? error : "unavailable");
+            "BPF2SOCKS local address map sync failed | family=%s%s%s%s", i ? "ipv6" : "ipv4",
+            path && object_id ? "" : " | Pin unavailable", error[0] ? " | " : "", error);
         asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_HELPER, message);
         return -1;
     }
@@ -464,8 +467,8 @@ static bool system_clear_tether(
         if (conflict) occupied = true;
         char message[192U];
         int written = snprintf(message, sizeof(message),
-            "Android IPv6 tethering offload cleanup failed for %s pref %u, %s", name, priority,
-            conflict ? "BPF2SOCKS hotspot TC deferred" : "continuing");
+            "Android IPv6 tethering offload cleanup failed | interface=%s | priority=%u%s", name,
+            priority, conflict ? " | BPF2SOCKS hotspot TC deferred" : "");
         if (asteriskd_supervisor_message_fit(message, sizeof(message), written)) {
             (void)asteriskd_log_line(&system->logger, ASTERISKD_LOG_LEVEL_WARNING,
                 ASTERISKD_COMPONENT_NETWORK, ASTERISKD_LOG_EVENT_CAPABILITY_ADJUSTED, message);
@@ -483,7 +486,7 @@ void asteriskd_supervisor_clear_tether(
     else if (found < 0) {
         (void)asteriskd_log_line(&system->logger, ASTERISKD_LOG_LEVEL_WARNING,
             ASTERISKD_COMPONENT_NETWORK, ASTERISKD_LOG_EVENT_CAPABILITY_ADJUSTED,
-            "cannot resolve hotspot interface, skipping tether offload cleanup");
+            "Tether offload cleanup skipped | Hotspot interface lookup failed");
     }
 }
 
@@ -599,9 +602,10 @@ int asteriskd_supervisor_reconcile_hotspot_tc(struct asteriskd_system_supervisor
     if (bpf2socks) system_forget_gone_hotspot_sysctls(system);
     struct if_nameindex *interfaces = if_nameindex();
     if (!interfaces) {
-        char detail[128U];
-        asteriskd_error_format(
-            detail, sizeof(detail), "hotspot interface enumeration failed: errno=%d", errno);
+        int saved = errno;
+        char detail[160U];
+        asteriskd_error_format(detail, sizeof(detail),
+            "Hotspot interface enumeration failed | errno=%d (%s)", saved, strerror(saved));
         // BPF2SOCKS needs the interface list to install its own filters.
         if (bpf2socks) {
             asteriskd_supervisor_log_failure(system, ASTERISKD_COMPONENT_NETWORK, detail);
